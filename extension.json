@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "name": "kolibri1",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.29",
+  "entry": "kolibri1_register",
+  "registration_target": "gufo_kolibri1",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "packages": [
+    {
+      "name": "icu-uc",
+      "pkg_config": "icu-uc"
+    }
+  ],
+  "providers": [
+    {
+      "id": "kolibri1",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:kolibri1"
+      ],
+      "model_ids": [
+        "Kolibri 1.1",
+        "Bienenelfe 1.1"
+      ],
+      "speculative": [],
+      "target": "gufo_kolibri1_text",
+      "entry": "kolibri1_provider_register"
+    }
+  ],
+  "targets": {
+    "gufo_kolibri1": {
+      "requires": []
+    },
+    "gufo_kolibri1_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_kolibri1_text": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "kolibri1_chat_template_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "kolibri1_kernels_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "kolibri1_eval_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    }
+  }
+}
