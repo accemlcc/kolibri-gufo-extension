@@ -161,6 +161,20 @@ int kolibri_kv_store_f16(const float* k, const float* v, uint16_t* k_cache,
                          uint32_t n, uint32_t n_kv_head, uint32_t head_dim,
                          int round_nvfp4, hipStream_t stream);
 
+/* Batched backup (restore=0) or restore (restore=1) of SWA ring cache rows
+ * across all n_swa_layers in a single launch.
+ * swa_k / swa_v have contiguous shape [n_swa_layers][ring][row_elems] (FP16).
+ * backup_k / backup_v have shape [n_swa_layers][max_slots][row_elems] (FP16).
+ * Copies t in [t_begin, t_end) between ring slot (pos_start + t) % ring and
+ * backup slot t for both K and V. */
+int kolibri_swa_ring_transfer(uint16_t* swa_k, uint16_t* swa_v,
+                              uint16_t* backup_k, uint16_t* backup_v,
+                              uint32_t n_swa_layers, uint32_t ring,
+                              uint32_t row_elems, uint32_t max_slots,
+                              uint32_t pos_start, uint32_t t_begin,
+                              uint32_t t_end, int restore,
+                              hipStream_t stream);
+
 /* Compute mean(k_cache[b*bs .. b*bs+bs-1][kv_head=0]) rounded to NVFP4 ->
  * k_blk_cache[b][head_dim] FP16 for all complete blocks overlapping
  * [pos_start, pos_start + n). */

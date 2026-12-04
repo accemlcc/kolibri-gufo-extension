@@ -181,18 +181,28 @@ std::unique_ptr<Session> Session::Create(const Model& model,
   const std::size_t kv_row_elems =
       static_cast<std::size_t>(cfg.n_head_kv) * cfg.head_dim;
 
-  // 40 SWA ring caches (verify passes defer ring writes to Keep())
+  // 40 SWA ring caches (contiguous slab for single-launch verify backup/restore)
   s->swa_k_.resize(cfg.n_swa_layers, nullptr);
   s->swa_v_.resize(cfg.n_swa_layers, nullptr);
   const std::size_t swa_elems =
       static_cast<std::size_t>(cfg.n_swa) * kv_row_elems;
+  const std::size_t swa_total_elems =
+      static_cast<std::size_t>(cfg.n_swa_layers) * swa_elems;
+  const std::size_t swa_backup_elems =
+      static_cast<std::size_t>(cfg.n_swa_layers) * kVerifyMax * kv_row_elems;
+  if (!AllocBuf(&s->swa_k_base_, swa_total_elems, &s->owned_allocs_,
+                &s->state_bytes_, error) ||
+      !AllocBuf(&s->swa_v_base_, swa_total_elems, &s->owned_allocs_,
+                &s->state_bytes_, error) ||
+      !AllocBuf(&s->swa_k_backup_, swa_backup_elems, &s->owned_allocs_,
+                nullptr, error) ||
+      !AllocBuf(&s->swa_v_backup_, swa_backup_elems, &s->owned_allocs_,
+                nullptr, error)) {
+    return nullptr;
+  }
   for (std::uint32_t i = 0; i < cfg.n_swa_layers; ++i) {
-    if (!AllocBuf(&s->swa_k_[i], swa_elems, &s->owned_allocs_, &s->state_bytes_,
-                  error) ||
-        !AllocBuf(&s->swa_v_[i], swa_elems, &s->owned_allocs_, &s->state_bytes_,
-                  error)) {
-      return nullptr;
-    }
+    s->swa_k_[i] = s->swa_k_base_ + static_cast<std::size_t>(i) * swa_elems;
+    s->swa_v_[i] = s->swa_v_base_ + static_cast<std::size_t>(i) * swa_elems;
   }
 
   // 4 sparse KV caches + incremental block-mean key caches
@@ -338,6 +348,8 @@ bool Session::Reset(std::string* error) {
   position_ = 0;
   history_.clear();
   verify_tokens_.clear();
+  verify_pos_start_ = 0;
+  verify_backed_up_ = false;
   if (hipStreamSynchronize(stream_) != hipSuccess) {
     if (error) *error = "kolibri1: Reset stream sync failed";
     return false;
@@ -349,6 +361,8 @@ std::int32_t* Session::BeginRestore(std::uint32_t n) {
   position_ = n;
   history_.assign(n, 0);
   verify_tokens_.clear();
+  verify_pos_start_ = 0;
+  verify_backed_up_ = false;
   return history_.data();
 }
 
@@ -1007,6 +1021,7 @@ bool Session::Step(std::int32_t token, std::string* error) {
 
 bool Session::VerifyTokens(std::span<const std::int32_t> tokens,
                            std::string* error) {
+  const auto& cfg = model_.config();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   if (n == 0 || n > kVerifyMax) {
     if (error) *error = "kolibri1: VerifyTokens count out of range";
@@ -1020,10 +1035,30 @@ bool Session::VerifyTokens(std::span<const std::int32_t> tokens,
     write_hook_(write_hook_data_, position_, position_ + n);
   }
 
+  // Save the SWA ring rows that draft positions [position_+1 .. position_+n-1]
+  // will overwrite whenever the ring wraps into live history (position_+n > n_swa),
+  // using a single batched kernel across all 40 SWA layers.
+  verify_pos_start_ = position_;
+  verify_backed_up_ = false;
+  if (n > 1 && position_ + n > cfg.n_swa) {
+    const std::uint32_t row_elems = cfg.n_head_kv * cfg.head_dim;
+    if (!CheckKernel(
+            kolibri_swa_ring_transfer(swa_k_base_, swa_v_base_, swa_k_backup_,
+                                      swa_v_backup_, cfg.n_swa_layers,
+                                      cfg.n_swa, row_elems, kVerifyMax,
+                                      position_, /*t_begin=*/1, /*t_end=*/n,
+                                      /*restore=*/0, stream_),
+            "swa_ring_backup", error)) {
+      return false;
+    }
+    verify_backed_up_ = true;
+  }
+
   verify_tokens_.assign(tokens.begin(), tokens.end());
   if (!EvalChunk(tokens, position_, /*compute_last_logits=*/false, nullptr,
                  /*compute_all_logits=*/true, error)) {
     verify_tokens_.clear();
+    verify_backed_up_ = false;
     return false;
   }
   return true;
@@ -1036,11 +1071,28 @@ std::span<const float> Session::PassLogits(std::uint32_t index) const {
 }
 
 bool Session::Keep(std::uint32_t kept, std::string* error) {
+  const auto& cfg = model_.config();
   const std::uint32_t total = static_cast<std::uint32_t>(verify_tokens_.size());
   if (kept == 0 || kept > total) {
     if (error) *error = "kolibri1: invalid Keep(kept) count";
     return false;
   }
+
+  // Restore overwritten SWA ring slots for rejected draft positions [kept..total)
+  // in a single batched launch on stream_ (ordered before the next step).
+  if (verify_backed_up_ && kept < total) {
+    const std::uint32_t row_elems = cfg.n_head_kv * cfg.head_dim;
+    if (!CheckKernel(
+            kolibri_swa_ring_transfer(swa_k_base_, swa_v_base_, swa_k_backup_,
+                                      swa_v_backup_, cfg.n_swa_layers,
+                                      cfg.n_swa, row_elems, kVerifyMax,
+                                      verify_pos_start_, /*t_begin=*/kept,
+                                      /*t_end=*/total, /*restore=*/1, stream_),
+            "swa_ring_restore", error)) {
+      return false;
+    }
+  }
+  verify_backed_up_ = false;
 
   history_.insert(history_.end(), verify_tokens_.begin(),
                   verify_tokens_.begin() + kept);

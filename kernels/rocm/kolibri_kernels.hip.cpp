@@ -717,6 +717,53 @@ __global__ void UpdateBlockKeysKernel(const _Float16* __restrict__ k_cache,
   for (int d = 0; d < 16; ++d) dst[d] = static_cast<_Float16>(v[d]);
 }
 
+// Batched SWA ring backup (restore=0) / restore (restore=1) across all SWA
+// layers and slots t in [t_begin, t_end) in one launch.
+__global__ void __launch_bounds__(128)
+    SwaRingTransferKernel(uint16_t* __restrict__ swa_k,
+                          uint16_t* __restrict__ swa_v,
+                          uint16_t* __restrict__ backup_k,
+                          uint16_t* __restrict__ backup_v, uint32_t ring,
+                          uint32_t row_elems, uint32_t max_slots,
+                          uint32_t pos_start, uint32_t t_begin, int restore) {
+  const uint32_t s = blockIdx.x;
+  const uint32_t t = t_begin + blockIdx.y;
+  const uint32_t slot = (pos_start + t) % ring;
+  const uint64_t ring_off = ((uint64_t)s * ring + slot) * row_elems;
+  const uint64_t bak_off = ((uint64_t)s * max_slots + t) * row_elems;
+
+  if ((row_elems & 7u) == 0u) {
+    const uint32_t vec_elems = row_elems >> 3u;
+    const uint32_t total_vec = vec_elems * 2u;
+    for (uint32_t i = threadIdx.x; i < total_vec; i += blockDim.x) {
+      const bool is_v = (i >= vec_elems);
+      const uint32_t vi = is_v ? (i - vec_elems) : i;
+      uint4* r_ptr =
+          reinterpret_cast<uint4*>((is_v ? swa_v : swa_k) + ring_off);
+      uint4* b_ptr =
+          reinterpret_cast<uint4*>((is_v ? backup_v : backup_k) + bak_off);
+      if (restore) {
+        r_ptr[vi] = b_ptr[vi];
+      } else {
+        b_ptr[vi] = r_ptr[vi];
+      }
+    }
+  } else {
+    const uint32_t total = row_elems * 2u;
+    for (uint32_t i = threadIdx.x; i < total; i += blockDim.x) {
+      const bool is_v = (i >= row_elems);
+      const uint32_t ei = is_v ? (i - row_elems) : i;
+      uint16_t* r_ptr = (is_v ? swa_v : swa_k) + ring_off;
+      uint16_t* b_ptr = (is_v ? backup_v : backup_k) + bak_off;
+      if (restore) {
+        r_ptr[ei] = b_ptr[ei];
+      } else {
+        b_ptr[ei] = r_ptr[ei];
+      }
+    }
+  }
+}
+
 // -------------------------------------------------- Sliding-Window GQA (128)
 
 // LDS-tiled 12-warp GQA kernel for head_dim = 128, gqa_ratio = 12 (48 / 4).
@@ -1487,6 +1534,22 @@ int kolibri_update_block_keys(const uint16_t* k_cache, uint16_t* k_blk_cache,
                      stream, reinterpret_cast<const _Float16*>(k_cache),
                      reinterpret_cast<_Float16*>(k_blk_cache), b_first,
                      n_blocks, n_kv_head, head_dim, block_size);
+  return Status();
+}
+
+int kolibri_swa_ring_transfer(uint16_t* swa_k, uint16_t* swa_v,
+                              uint16_t* backup_k, uint16_t* backup_v,
+                              uint32_t n_swa_layers, uint32_t ring,
+                              uint32_t row_elems, uint32_t max_slots,
+                              uint32_t pos_start, uint32_t t_begin,
+                              uint32_t t_end, int restore,
+                              hipStream_t stream) {
+  if (n_swa_layers == 0 || row_elems == 0 || t_end <= t_begin) return 0;
+  if (ring == 0 || t_end > max_slots) return 1;
+  dim3 grid(n_swa_layers, t_end - t_begin);
+  hipLaunchKernelGGL(SwaRingTransferKernel, grid, dim3(128), 0, stream, swa_k,
+                     swa_v, backup_k, backup_v, ring, row_elems, max_slots,
+                     pos_start, t_begin, restore);
   return Status();
 }
 

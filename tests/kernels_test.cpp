@@ -671,6 +671,102 @@ void TestTwoLevelSparsePipeline() {
   std::printf("PASS TwoLevelSparsePipeline (max_err=%.2e)\n", max_err);
 }
 
+void TestSwaRingTransfer() {
+  // Exact Kolibri geometry: 40 SWA layers, 513-slot ring, 4*128=512 FP16/row,
+  // verify batch of 8 wrapping across the 512 -> 0 boundary (pos_start = 510).
+  constexpr uint32_t kLayers = 40;
+  constexpr uint32_t kRing = 513;
+  constexpr uint32_t kRowElems = 512;
+  constexpr uint32_t kMaxSlots = 8;
+  constexpr uint32_t kPosStart = 510;
+  constexpr uint32_t kTotal = 8;
+  constexpr uint32_t kKept = 3;  // keep t=0,1,2 (slots 510,511,512); reject t=3..7 (slots 0..4)
+
+  const std::size_t ring_total =
+      static_cast<std::size_t>(kLayers) * kRing * kRowElems;
+  const std::size_t bak_total =
+      static_cast<std::size_t>(kLayers) * kMaxSlots * kRowElems;
+
+  std::vector<uint16_t> h_k(ring_total), h_v(ring_total);
+  for (uint32_t s = 0; s < kLayers; ++s) {
+    for (uint32_t r = 0; r < kRing; ++r) {
+      const std::size_t base =
+          (static_cast<std::size_t>(s) * kRing + r) * kRowElems;
+      for (uint32_t e = 0; e < kRowElems; ++e) {
+        h_k[base + e] = static_cast<uint16_t>((s * 997u + r * 31u + e) & 0xFFFFu);
+        h_v[base + e] = static_cast<uint16_t>((s * 521u + r * 17u + e + 7u) & 0xFFFFu);
+      }
+    }
+  }
+  const std::vector<uint16_t> orig_k = h_k;
+  const std::vector<uint16_t> orig_v = h_v;
+
+  DevBuf<uint16_t> d_k(ring_total), d_v(ring_total);
+  DevBuf<uint16_t> d_bak_k(bak_total), d_bak_v(bak_total);
+  d_k.Upload(h_k);
+  d_v.Upload(h_v);
+
+  // 1. Backup slots t=1..7 across all 40 layers in one launch.
+  if (kolibri_swa_ring_transfer(d_k.ptr, d_v.ptr, d_bak_k.ptr, d_bak_v.ptr,
+                                kLayers, kRing, kRowElems, kMaxSlots,
+                                kPosStart, /*t_begin=*/1, /*t_end=*/kTotal,
+                                /*restore=*/0, nullptr) != 0) {
+    Fail("SwaRingTransfer", "backup launch failed");
+    return;
+  }
+
+  // 2. Simulate inline EvalChunk overwrite of slots (kPosStart + t) % kRing.
+  std::vector<uint16_t> h_k_over = h_k;
+  std::vector<uint16_t> h_v_over = h_v;
+  for (uint32_t s = 0; s < kLayers; ++s) {
+    for (uint32_t t = 0; t < kTotal; ++t) {
+      const uint32_t slot = (kPosStart + t) % kRing;
+      const std::size_t base =
+          (static_cast<std::size_t>(s) * kRing + slot) * kRowElems;
+      for (uint32_t e = 0; e < kRowElems; ++e) {
+        h_k_over[base + e] = static_cast<uint16_t>(0xA000u ^ (s * 13u + t * 7u + e));
+        h_v_over[base + e] = static_cast<uint16_t>(0xB000u ^ (s * 19u + t * 5u + e));
+      }
+    }
+  }
+  d_k.Upload(h_k_over);
+  d_v.Upload(h_v_over);
+
+  // 3. Restore rejected draft slots t=kKept..kTotal-1 (wraparound slots 0..4).
+  if (kolibri_swa_ring_transfer(d_k.ptr, d_v.ptr, d_bak_k.ptr, d_bak_v.ptr,
+                                kLayers, kRing, kRowElems, kMaxSlots,
+                                kPosStart, /*t_begin=*/kKept, /*t_end=*/kTotal,
+                                /*restore=*/1, nullptr) != 0 ||
+      hipDeviceSynchronize() != hipSuccess) {
+    Fail("SwaRingTransfer", "restore launch failed");
+    return;
+  }
+
+  const auto got_k = d_k.Download();
+  const auto got_v = d_v.Download();
+  for (uint32_t s = 0; s < kLayers; ++s) {
+    for (uint32_t r = 0; r < kRing; ++r) {
+      const bool accepted = (r == 510u || r == 511u || r == 512u);
+      const std::vector<uint16_t>& exp_k = accepted ? h_k_over : orig_k;
+      const std::vector<uint16_t>& exp_v = accepted ? h_v_over : orig_v;
+      const std::size_t base =
+          (static_cast<std::size_t>(s) * kRing + r) * kRowElems;
+      for (uint32_t e = 0; e < kRowElems; ++e) {
+        if (got_k[base + e] != exp_k[base + e] ||
+            got_v[base + e] != exp_v[base + e]) {
+          std::fprintf(stderr,
+                       "FAIL [SwaRingTransfer]: layer=%u slot=%u elem=%u\n",
+                       s, r, e);
+          ++g_failures;
+          return;
+        }
+      }
+    }
+  }
+  std::printf(
+      "PASS SwaRingTransfer (40 layers x 513 ring wraparound rollback bit-exact)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -687,6 +783,7 @@ int main() {
   TestSwaAttention();
   TestTopkRadix();
   TestTwoLevelSparsePipeline();
+  TestSwaRingTransfer();
   if (g_failures > 0) {
     std::fprintf(stderr, "%d test(s) FAILED\n", g_failures);
     return 1;

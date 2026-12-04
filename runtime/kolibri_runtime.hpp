@@ -256,11 +256,18 @@ class Session {
   // Pending verify pass state
   std::vector<std::int32_t> verify_tokens_;
   std::vector<float> pass_logits_;
+  std::uint32_t verify_pos_start_ = 0;
+  bool verify_backed_up_ = false;
 
   // Persistent session state on device:
-  // 40 SWA ring caches: [n_swa][n_head_kv][head_dim] FP16 each
+  // 40 SWA ring caches stored contiguously: [n_swa_layers][n_swa][kv_row] FP16
+  std::uint16_t* swa_k_base_ = nullptr;
+  std::uint16_t* swa_v_base_ = nullptr;
   std::vector<std::uint16_t*> swa_k_;
   std::vector<std::uint16_t*> swa_v_;
+  // SWA backup for verify rollback: [n_swa_layers][kVerifyMax][kv_row] FP16
+  std::uint16_t* swa_k_backup_ = nullptr;
+  std::uint16_t* swa_v_backup_ = nullptr;
 
   // 4 sparse KV sources: [max_context][n_head_kv][head_dim] FP16 each
   std::vector<std::uint16_t*> sparse_k_;
@@ -287,7 +294,7 @@ class Session {
   std::int32_t* d_pool_blocks_ = nullptr;  // [kPrefillMax][pool_top_k_blocks]
   float* d_scores_ = nullptr;        // [kSparseSubChunk][max_cand]
   std::int32_t* d_cand_keys_ = nullptr;    // [kSparseSubChunk][max_cand]
-  std::int32_t* d_attend_keys_ = nullptr;  // [kSparseSubChunk][n_attend]
+  std::int32_t* d_attend_keys_ = nullptr;  // [kPrefillMax][n_attend]
 
   // FFN & MoE scratch
   float* d_ffn_gate_ = nullptr;      // [kPrefillMax][max(d_ff, d_ff_shexp)]
