@@ -581,23 +581,46 @@ __global__ void RouteSigmoidKernel(const float* __restrict__ logits,
 
 // ---------------------------------------------------------------- NeoX RoPE
 
-// Half-split NeoX RoPE (pairs (i, i + head_dim/2)).
-__global__ void RopeNeoxKernel(float* __restrict__ x,
-                               const int32_t* __restrict__ pos, uint32_t heads,
-                               uint32_t head_dim, float base) {
-  const uint32_t t = blockIdx.y;
+// Per-token sin/cos table for half-split NeoX RoPE, computed once per chunk
+// (FP64 theta -> FP32 sin/cos, bit-identical to the per-element values the
+// legacy in-kernel computation produced).
+__global__ void RopeSincosTableKernel(const int32_t* __restrict__ pos,
+                                      uint32_t n, uint32_t head_dim,
+                                      float base, float* __restrict__ table) {
   const uint32_t half = head_dim >> 1u;
-  const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= heads * half) return;
-  const uint32_t h = idx / half;
-  const uint32_t i = idx % half;
+  const uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= (uint64_t)n * half) return;
+  const uint32_t t = static_cast<uint32_t>(gid / half);
+  const uint32_t i = static_cast<uint32_t>(gid % half);
   const double theta =
       static_cast<double>(pos[t]) *
       pow(static_cast<double>(base),
           -2.0 * static_cast<double>(i) / static_cast<double>(head_dim));
-  const float s = static_cast<float>(sin(theta));
-  const float c = static_cast<float>(cos(theta));
-  float* row = x + ((uint64_t)t * heads + h) * head_dim;
+  float* dst = table + gid * 2u;
+  dst[0] = static_cast<float>(sin(theta));
+  dst[1] = static_cast<float>(cos(theta));
+}
+
+// Applies a precomputed rope table to Q and K in a single launch (half-split
+// NeoX rotation, pairs (i, i + head_dim/2)).
+__global__ void RopeNeoxQKKernel(float* __restrict__ q, float* __restrict__ k,
+                                 const float* __restrict__ table, uint32_t n,
+                                 uint32_t q_heads, uint32_t k_heads,
+                                 uint32_t head_dim) {
+  const uint32_t half = head_dim >> 1u;
+  const uint32_t total_heads = q_heads + k_heads;
+  const uint32_t t = blockIdx.y;
+  if (t >= n) return;
+  const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total_heads * half) return;
+  const uint32_t h = idx / half;
+  const uint32_t i = idx % half;
+  const float* ts = table + ((uint64_t)t * half + i) * 2u;
+  const float s = ts[0];
+  const float c = ts[1];
+  float* row = (h < q_heads)
+                   ? q + ((uint64_t)t * q_heads + h) * head_dim
+                   : k + ((uint64_t)t * k_heads + (h - q_heads)) * head_dim;
   const float x0 = row[i];
   const float x1 = row[i + half];
   row[i] = x0 * c - x1 * s;
@@ -807,29 +830,6 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
 
 // -------------------------------------------------- 2-Level Lightning Indexer
 
-__global__ void ExtractQRouteKernel(const float* __restrict__ q,
-                                    float* __restrict__ q_route, uint32_t n,
-                                    uint32_t n_head, uint32_t n_route,
-                                    uint32_t head_dim) {
-  const uint32_t groups_per_head = head_dim >> 4u;
-  const uint32_t groups_per_tok = n_route * groups_per_head;
-  const uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (gid >= (uint64_t)n * groups_per_tok) return;
-
-  const uint32_t t = static_cast<uint32_t>(gid / groups_per_tok);
-  const uint32_t rem = static_cast<uint32_t>(gid % groups_per_tok);
-  const uint32_t h = rem / groups_per_head;
-  const uint32_t off = (rem % groups_per_head) << 4u;
-
-  const float* src = q + ((uint64_t)t * n_head + h) * head_dim + off;
-  float* dst = q_route + ((uint64_t)t * n_route + h) * head_dim + off;
-  float v[16];
-#pragma unroll
-  for (int j = 0; j < 16; ++j) v[j] = src[j];
-  RoundNvfp4Group16(v);
-#pragma unroll
-  for (int j = 0; j < 16; ++j) dst[j] = v[j];
-}
 
 // Coarse block scorer: block caches q_route[t][12][128] in LDS (6 KB), then
 // 8 warps score 8 blocks at a time (each warp reads k_blk[b] once and dots
@@ -838,7 +838,7 @@ constexpr uint32_t kScoreWarps = 8;
 constexpr uint32_t kScoreColsPerBlock = 64;
 
 __global__ void __launch_bounds__(32 * kScoreWarps)
-    ScoreBlocks128Kernel(const float* __restrict__ q_route,
+    ScoreBlocks128Kernel(const float* __restrict__ q, uint32_t n_head,
                          const _Float16* __restrict__ k_blk_cache,
                          const int32_t* __restrict__ pos,
                          float* __restrict__ scores, uint32_t n_blk,
@@ -849,10 +849,20 @@ __global__ void __launch_bounds__(32 * kScoreWarps)
   const uint32_t lane = tid & 31u;
   const uint32_t warp = tid >> 5u;
 
-  const float* qt = q_route + (uint64_t)t * n_route * 128u;
-  const uint32_t total_f4 = (n_route * 128u) >> 2u;
-  for (uint32_t i = tid; i < total_f4; i += blockDim.x) {
-    reinterpret_cast<float4*>(s_q)[i] = reinterpret_cast<const float4*>(qt)[i];
+  // LDS fill: first n_route Q heads, NVFP4 group-16 rounded (replaces the
+  // former separate extract_q_route pass; rows t are contiguous in memory).
+  const uint32_t groups_per_head = 128u >> 4u;
+  for (uint32_t g = tid; g < n_route * groups_per_head; g += blockDim.x) {
+    const uint32_t h = g / groups_per_head;
+    const uint32_t off = (g % groups_per_head) << 4u;
+    const float* src = q + ((uint64_t)t * n_head + h) * 128u + off;
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = src[j];
+    RoundNvfp4Group16(v);
+    float* dst = &s_q[0][0] + g * 16u;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) dst[j] = v[j];
   }
   __syncthreads();
 
@@ -883,7 +893,7 @@ __global__ void __launch_bounds__(32 * kScoreWarps)
 // key_pos (direct or via pool_blocks), filters to [n_sink, pos[t] - n_recent],
 // and scores against k_cache[key_pos][kv_head=0][0..127].
 __global__ void __launch_bounds__(32 * kScoreWarps)
-    ScoreKeys128Kernel(const float* __restrict__ q_route,
+    ScoreKeys128Kernel(const float* __restrict__ q, uint32_t n_head,
                        const _Float16* __restrict__ k_cache,
                        const int32_t* __restrict__ pool_blocks,
                        const int32_t* __restrict__ pos,
@@ -898,10 +908,20 @@ __global__ void __launch_bounds__(32 * kScoreWarps)
   const uint32_t lane = tid & 31u;
   const uint32_t warp = tid >> 5u;
 
-  const float* qt = q_route + (uint64_t)t * n_route * 128u;
-  const uint32_t total_f4 = (n_route * 128u) >> 2u;
-  for (uint32_t i = tid; i < total_f4; i += blockDim.x) {
-    reinterpret_cast<float4*>(s_q)[i] = reinterpret_cast<const float4*>(qt)[i];
+  // LDS fill: first n_route Q heads, NVFP4 group-16 rounded (replaces the
+  // former separate extract_q_route pass; rows t are contiguous in memory).
+  const uint32_t groups_per_head = 128u >> 4u;
+  for (uint32_t g = tid; g < n_route * groups_per_head; g += blockDim.x) {
+    const uint32_t h = g / groups_per_head;
+    const uint32_t off = (g % groups_per_head) << 4u;
+    const float* src = q + ((uint64_t)t * n_head + h) * 128u + off;
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = src[j];
+    RoundNvfp4Group16(v);
+    float* dst = &s_q[0][0] + g * 16u;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) dst[j] = v[j];
   }
   __syncthreads();
 
@@ -1396,14 +1416,28 @@ int kolibri_route_sigmoid(const float* logits, const float* bias, int32_t* ids,
   return Status();
 }
 
-int kolibri_rope_neox(float* x, const int32_t* pos, uint32_t n, uint32_t heads,
-                      uint32_t head_dim, float base, hipStream_t stream) {
+int kolibri_rope_table(const int32_t* pos, uint32_t n, uint32_t head_dim,
+                       float base, float* table, hipStream_t stream) {
   if (n == 0) return 0;
   if ((head_dim & 1u) != 0) return 1;
-  const uint32_t total = heads * (head_dim >> 1u);
+  const uint32_t half = head_dim >> 1u;
+  const uint64_t total = (uint64_t)n * half;
+  const uint32_t blocks =
+      static_cast<uint32_t>((total + kBlock - 1u) / kBlock);
+  hipLaunchKernelGGL(RopeSincosTableKernel, dim3(blocks), dim3(kBlock), 0,
+                     stream, pos, n, head_dim, base, table);
+  return Status();
+}
+
+int kolibri_rope_neox_qk(float* q, float* k, const float* table, uint32_t n,
+                         uint32_t q_heads, uint32_t k_heads,
+                         uint32_t head_dim, hipStream_t stream) {
+  if (n == 0 || q_heads + k_heads == 0) return 0;
+  if ((head_dim & 1u) != 0) return 1;
+  const uint32_t total = (q_heads + k_heads) * (head_dim >> 1u);
   dim3 grid((total + kBlock - 1u) / kBlock, n);
-  hipLaunchKernelGGL(RopeNeoxKernel, grid, dim3(kBlock), 0, stream, x, pos,
-                     heads, head_dim, base);
+  hipLaunchKernelGGL(RopeNeoxQKKernel, grid, dim3(kBlock), 0, stream, q, k,
+                     table, n, q_heads, k_heads, head_dim);
   return Status();
 }
 
@@ -1476,42 +1510,30 @@ int kolibri_swa_attention(const float* q, const uint16_t* k_cache,
   return Status();
 }
 
-int kolibri_extract_q_route(const float* q, float* q_route, uint32_t n,
-                            uint32_t n_head, uint32_t n_route,
-                            uint32_t head_dim, hipStream_t stream) {
-  if (n == 0) return 0;
-  if ((head_dim & 15u) != 0 || n_route > n_head) return 1;
-  const uint64_t total_groups =
-      (uint64_t)n * n_route * (head_dim >> 4u);
-  const uint32_t blocks =
-      static_cast<uint32_t>((total_groups + kBlock - 1u) / kBlock);
-  hipLaunchKernelGGL(ExtractQRouteKernel, dim3(blocks), dim3(kBlock), 0, stream,
-                     q, q_route, n, n_head, n_route, head_dim);
-  return Status();
-}
 
-int kolibri_score_blocks(const float* q_route, const uint16_t* k_blk_cache,
-                         const int32_t* pos, float* scores, uint32_t n,
-                         uint32_t n_blk, uint32_t n_route, uint32_t head_dim,
+int kolibri_score_blocks(const float* q, uint32_t n_head,
+                         const uint16_t* k_blk_cache, const int32_t* pos,
+                         float* scores, uint32_t n, uint32_t n_blk,
+                         uint32_t n_route, uint32_t head_dim,
                          uint32_t block_size, hipStream_t stream) {
   if (n == 0 || n_blk == 0) return 0;
   if (head_dim != 128u || n_route == 0 || n_route > 12u) return 1;
   const float scale = 1.0f / (static_cast<float>(n_route) * sqrtf(128.0f));
   dim3 grid((n_blk + kScoreColsPerBlock - 1u) / kScoreColsPerBlock, n);
   hipLaunchKernelGGL(ScoreBlocks128Kernel, grid, dim3(32 * kScoreWarps), 0,
-                     stream, q_route,
+                     stream, q, n_head,
                      reinterpret_cast<const _Float16*>(k_blk_cache), pos,
                      scores, n_blk, n_route, block_size, scale);
   return Status();
 }
 
-int kolibri_score_keys(const float* q_route, const uint16_t* k_cache,
-                       const int32_t* pool_blocks, const int32_t* pos,
-                       float* scores, int32_t* cand_keys, uint32_t n,
-                       uint32_t n_cand, uint32_t n_kv_head, uint32_t n_route,
-                       uint32_t head_dim, uint32_t block_size,
-                       uint32_t n_sink, uint32_t n_recent, int use_pool,
-                       hipStream_t stream) {
+int kolibri_score_keys(const float* q, uint32_t n_head,
+                       const uint16_t* k_cache, const int32_t* pool_blocks,
+                       const int32_t* pos, float* scores, int32_t* cand_keys,
+                       uint32_t n, uint32_t n_cand, uint32_t n_kv_head,
+                       uint32_t n_route, uint32_t head_dim,
+                       uint32_t block_size, uint32_t n_sink, uint32_t n_recent,
+                       int use_pool, hipStream_t stream) {
   if (n == 0 || n_cand == 0) return 0;
   if (head_dim != 128u || n_route == 0 || n_route > 12u) return 1;
   if (use_pool && (pool_blocks == nullptr || block_size == 0 ||
@@ -1521,7 +1543,7 @@ int kolibri_score_keys(const float* q_route, const uint16_t* k_cache,
   const float scale = 1.0f / (static_cast<float>(n_route) * sqrtf(128.0f));
   dim3 grid((n_cand + kScoreColsPerBlock - 1u) / kScoreColsPerBlock, n);
   hipLaunchKernelGGL(ScoreKeys128Kernel, grid, dim3(32 * kScoreWarps), 0,
-                     stream, q_route,
+                     stream, q, n_head,
                      reinterpret_cast<const _Float16*>(k_cache), pool_blocks,
                      pos, scores, cand_keys, n_cand, n_kv_head, n_route,
                      block_size, n_sink, n_recent, use_pool, scale);

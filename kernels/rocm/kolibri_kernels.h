@@ -137,9 +137,17 @@ int kolibri_route_sigmoid(const float* logits, const float* bias, int32_t* ids,
 
 /* ------------------------------------------------------- RoPE & NVFP4 Cache */
 
-/* Half-split NeoX RoPE (in-place on x[n][heads][head_dim]). */
-int kolibri_rope_neox(float* x, const int32_t* pos, uint32_t n, uint32_t heads,
-                      uint32_t head_dim, float base, hipStream_t stream);
+/* Per-token sin/cos table for half-split NeoX RoPE:
+ * table[(t * (head_dim/2) + i) * 2 + {0,1}] = sin/cos of
+ * pos[t] * base^(-2i/head_dim), computed in FP64 and stored as FP32. */
+int kolibri_rope_table(const int32_t* pos, uint32_t n, uint32_t head_dim,
+                       float base, float* table, hipStream_t stream);
+
+/* Applies a rope table (kolibri_rope_table) to Q [n][q_heads][head_dim] and
+ * K [n][k_heads][head_dim] in place in a single launch. */
+int kolibri_rope_neox_qk(float* q, float* k, const float* table, uint32_t n,
+                         uint32_t q_heads, uint32_t k_heads,
+                         uint32_t head_dim, hipStream_t stream);
 
 /* Exact group-16 NVFP4 (E2M1 + E4M3 scale) rounding matching ggml_round_nvfp4. */
 int kolibri_round_nvfp4(const float* src, float* dst, uint64_t count,
@@ -177,30 +185,30 @@ int kolibri_swa_attention(const float* q, const uint16_t* k_cache,
                           uint32_t head_dim, uint32_t window,
                           hipStream_t stream);
 
-/* Extract first n_route Q heads [n][n_route][head_dim] rounded to NVFP4. */
-int kolibri_extract_q_route(const float* q, float* q_route, uint32_t n,
-                            uint32_t n_head, uint32_t n_route,
-                            uint32_t head_dim, hipStream_t stream);
 
-/* Coarse block scoring: scores[t][b] = mean_h ReLU(q_route[t][h] . k_blk[b]) /
+/* Coarse block scoring: scores[t][b] = mean_h ReLU(q[t][h] . k_blk[b]) /
  * sqrt(head_dim) for complete blocks with (b+1)*block_size - 1 <= pos[t],
- * else -INFINITY. */
-int kolibri_score_blocks(const float* q_route, const uint16_t* k_blk_cache,
-                         const int32_t* pos, float* scores, uint32_t n,
-                         uint32_t n_blk, uint32_t n_route, uint32_t head_dim,
+ * else -INFINITY. q is the full [n][n_head][head_dim] projection; the first
+ * n_route heads are used, NVFP4-rounded group-16 on LDS fill. */
+int kolibri_score_blocks(const float* q, uint32_t n_head,
+                         const uint16_t* k_blk_cache, const int32_t* pos,
+                         float* scores, uint32_t n, uint32_t n_blk,
+                         uint32_t n_route, uint32_t head_dim,
                          uint32_t block_size, hipStream_t stream);
 
 /* Fine key scoring over either [0..n_cand) directly (use_pool=0) or blocks
  * pool_blocks[t][0..n_pool_blocks) (use_pool=1, n_cand=n_pool_blocks*bs).
  * Keys outside [n_sink, pos[t] - n_recent] get score -INFINITY.
- * Writes scores[t][c] and cand_keys[t][c]. */
-int kolibri_score_keys(const float* q_route, const uint16_t* k_cache,
-                       const int32_t* pool_blocks, const int32_t* pos,
-                       float* scores, int32_t* cand_keys, uint32_t n,
-                       uint32_t n_cand, uint32_t n_kv_head, uint32_t n_route,
-                       uint32_t head_dim, uint32_t block_size,
-                       uint32_t n_sink, uint32_t n_recent, int use_pool,
-                       hipStream_t stream);
+ * Writes scores[t][c] and cand_keys[t][c]. q is the full
+ * [n][n_head][head_dim] projection; the first n_route heads are used,
+ * NVFP4-rounded group-16 on LDS fill. */
+int kolibri_score_keys(const float* q, uint32_t n_head,
+                       const uint16_t* k_cache, const int32_t* pool_blocks,
+                       const int32_t* pos, float* scores, int32_t* cand_keys,
+                       uint32_t n, uint32_t n_cand, uint32_t n_kv_head,
+                       uint32_t n_route, uint32_t head_dim,
+                       uint32_t block_size, uint32_t n_sink, uint32_t n_recent,
+                       int use_pool, hipStream_t stream);
 
 /* Exact deterministic GPU radix top-k over n rows of count floats.
  * Writes top k indices (0..count-1, or -1 if fewer than k finite scores) to

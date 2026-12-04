@@ -256,15 +256,11 @@ class Session {
   // Pending verify pass state
   std::vector<std::int32_t> verify_tokens_;
   std::vector<float> pass_logits_;
-  std::uint32_t verify_pos_start_ = 0;
 
   // Persistent session state on device:
   // 40 SWA ring caches: [n_swa][n_head_kv][head_dim] FP16 each
   std::vector<std::uint16_t*> swa_k_;
   std::vector<std::uint16_t*> swa_v_;
-  // SWA backup for verify rollback: [kVerifyMax][n_head_kv][head_dim] FP16/layer
-  std::vector<std::uint16_t*> swa_k_backup_;
-  std::vector<std::uint16_t*> swa_v_backup_;
 
   // 4 sparse KV sources: [max_context][n_head_kv][head_dim] FP16 each
   std::vector<std::uint16_t*> sparse_k_;
@@ -276,6 +272,7 @@ class Session {
   std::vector<std::int32_t> h_pos_;
   std::int32_t* d_tokens_ = nullptr;
   std::int32_t* d_pos_ = nullptr;
+  float* d_rope_table_ = nullptr;    // [kPrefillMax][head_dim] (sin,cos pairs)
   float* d_hidden_ = nullptr;        // [kPrefillMax][d_model]
   float* d_norm_ = nullptr;          // [kPrefillMax][d_model]
   std::uint16_t* d_norm_h_ = nullptr;// [kPrefillMax][d_model]
@@ -287,7 +284,6 @@ class Session {
   std::uint16_t* d_attn_out_h_ = nullptr;  // [kPrefillMax][n_head * head_dim]
 
   // Sparse routing scratch
-  float* d_q_route_ = nullptr;       // [kSparseSubChunk][n_route][head_dim]
   std::int32_t* d_pool_blocks_ = nullptr;  // [kPrefillMax][pool_top_k_blocks]
   float* d_scores_ = nullptr;        // [kSparseSubChunk][max_cand]
   std::int32_t* d_cand_keys_ = nullptr;    // [kSparseSubChunk][max_cand]

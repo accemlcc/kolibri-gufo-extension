@@ -266,9 +266,13 @@ void TestRopeNeox() {
 
   DevBuf<float> d_x(h_x.size());
   DevBuf<int32_t> d_pos(kN);
+  DevBuf<float> d_table(kN * kDim);
   d_x.Upload(h_x);
   d_pos.Upload(h_pos);
-  if (kolibri_rope_neox(d_x.ptr, d_pos.ptr, kN, kHeads, kDim, kBase, nullptr) !=
+  if (kolibri_rope_table(d_pos.ptr, kN, kDim, kBase, d_table.ptr, nullptr) !=
+              0 ||
+      kolibri_rope_neox_qk(d_x.ptr, nullptr, d_table.ptr, kN, kHeads, 0, kDim,
+                           nullptr) !=
           0 ||
       hipDeviceSynchronize() != hipSuccess) {
     Fail("RopeNeox", "kernel launch failed");
@@ -555,9 +559,8 @@ void TestTwoLevelSparsePipeline() {
   std::vector<float> h_q(kQ * kHead * kDim);
   for (auto& v : h_q) v = dist(rng);
 
-  DevBuf<float> d_q(h_q.size()), d_qroute(kQ * kRoute * kDim),
-      d_bscores(kQ * kNBlk), d_kscores(kQ * kPoolBlocks * kBs),
-      d_out(h_q.size());
+  DevBuf<float> d_q(h_q.size()), d_bscores(kQ * kNBlk),
+      d_kscores(kQ * kPoolBlocks * kBs), d_out(h_q.size());
   DevBuf<int32_t> d_qpos(kQ), d_pool(kQ * kPoolBlocks),
       d_cand(kQ * kPoolBlocks * kBs), d_attend(kQ * kAttend);
   d_q.Upload(h_q);
@@ -568,13 +571,12 @@ void TestTwoLevelSparsePipeline() {
                            nullptr) != 0 ||
       kolibri_update_block_keys(d_kc.ptr, d_kblk.ptr, 0, kTotalKv, kKvHead,
                                 kDim, kBs, nullptr) != 0 ||
-      kolibri_extract_q_route(d_q.ptr, d_qroute.ptr, kQ, kHead, kRoute, kDim,
-                              nullptr) != 0 ||
-      kolibri_score_blocks(d_qroute.ptr, d_kblk.ptr, d_qpos.ptr, d_bscores.ptr,
-                           kQ, kNBlk, kRoute, kDim, kBs, nullptr) != 0 ||
+      kolibri_score_blocks(d_q.ptr, kHead, d_kblk.ptr, d_qpos.ptr,
+                           d_bscores.ptr, kQ, kNBlk, kRoute, kDim, kBs,
+                           nullptr) != 0 ||
       kolibri_topk_radix(d_bscores.ptr, nullptr, d_pool.ptr, kQ, kNBlk,
                          kPoolBlocks, 0, nullptr) != 0 ||
-      kolibri_score_keys(d_qroute.ptr, d_kc.ptr, d_pool.ptr, d_qpos.ptr,
+      kolibri_score_keys(d_q.ptr, kHead, d_kc.ptr, d_pool.ptr, d_qpos.ptr,
                          d_kscores.ptr, d_cand.ptr, kQ, kPoolBlocks * kBs,
                          kKvHead, kRoute, kDim, kBs, kSink, kRecent, 1,
                          nullptr) != 0 ||

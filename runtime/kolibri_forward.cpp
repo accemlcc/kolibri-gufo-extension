@@ -181,22 +181,16 @@ std::unique_ptr<Session> Session::Create(const Model& model,
   const std::size_t kv_row_elems =
       static_cast<std::size_t>(cfg.n_head_kv) * cfg.head_dim;
 
-  // 40 SWA ring caches + verify backup buffers
+  // 40 SWA ring caches (verify passes defer ring writes to Keep())
   s->swa_k_.resize(cfg.n_swa_layers, nullptr);
   s->swa_v_.resize(cfg.n_swa_layers, nullptr);
-  s->swa_k_backup_.resize(cfg.n_swa_layers, nullptr);
-  s->swa_v_backup_.resize(cfg.n_swa_layers, nullptr);
   const std::size_t swa_elems =
       static_cast<std::size_t>(cfg.n_swa) * kv_row_elems;
   for (std::uint32_t i = 0; i < cfg.n_swa_layers; ++i) {
     if (!AllocBuf(&s->swa_k_[i], swa_elems, &s->owned_allocs_, &s->state_bytes_,
                   error) ||
         !AllocBuf(&s->swa_v_[i], swa_elems, &s->owned_allocs_, &s->state_bytes_,
-                  error) ||
-        !AllocBuf(&s->swa_k_backup_[i], kVerifyMax * kv_row_elems,
-                  &s->owned_allocs_, nullptr, error) ||
-        !AllocBuf(&s->swa_v_backup_[i], kVerifyMax * kv_row_elems,
-                  &s->owned_allocs_, nullptr, error)) {
+                  error)) {
       return nullptr;
     }
   }
@@ -223,7 +217,6 @@ std::unique_ptr<Session> Session::Create(const Model& model,
   // Reusable per-chunk scratch buffers
   const std::size_t q_dim = static_cast<std::size_t>(cfg.n_head) * cfg.head_dim;
   const std::size_t ffn_dim = std::max<std::size_t>(cfg.d_ff, cfg.d_ff_shexp);
-  const std::size_t n_route = cfg.n_head / cfg.n_head_kv;
   const std::size_t pool_size =
       static_cast<std::size_t>(cfg.pool_top_k_blocks) * cfg.pool_block_size;
   const std::size_t max_cand = std::max<std::size_t>(max_blks, pool_size);
@@ -249,6 +242,9 @@ std::unique_ptr<Session> Session::Create(const Model& model,
   if (!AllocBuf(&s->d_tokens_, kPrefillMax, &s->owned_allocs_, nullptr,
                 error) ||
       !AllocBuf(&s->d_pos_, kPrefillMax, &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_rope_table_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.head_dim,
+                &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_hidden_,
                 static_cast<std::size_t>(kPrefillMax) * cfg.d_model,
                 &s->owned_allocs_, nullptr, error) ||
@@ -272,10 +268,6 @@ std::unique_ptr<Session> Session::Create(const Model& model,
       !AllocBuf(&s->d_attn_out_h_,
                 static_cast<std::size_t>(kPrefillMax) * q_dim,
                 &s->owned_allocs_, nullptr, error) ||
-      !AllocBuf(&s->d_q_route_,
-                static_cast<std::size_t>(kSparseSubChunk) * n_route *
-                    cfg.head_dim,
-                &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_pool_blocks_,
                 static_cast<std::size_t>(kPrefillMax) * cfg.pool_top_k_blocks,
                 &s->owned_allocs_, nullptr, error) ||
@@ -286,7 +278,7 @@ std::unique_ptr<Session> Session::Create(const Model& model,
                 static_cast<std::size_t>(kSparseSubChunk) * max_cand,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_attend_keys_,
-                static_cast<std::size_t>(kSparseSubChunk) * n_attend,
+                static_cast<std::size_t>(kPrefillMax) * n_attend,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_ffn_gate_,
                 static_cast<std::size_t>(kPrefillMax) * ffn_dim,
@@ -405,6 +397,14 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     return false;
   }
 
+  // One sin/cos table per chunk; every SWA layer reuses it (half-split NeoX).
+  if (!CheckKernel(kolibri_rope_table(d_pos_, n, cfg.head_dim,
+                                      cfg.rope_freq_base, d_rope_table_,
+                                      stream_),
+                   "rope_table", error)) {
+    return false;
+  }
+
   if (!CheckKernel(kolibri_embed(model_.tok_embd().type, model_.tok_embd().ptr,
                                  d_tokens_, n, cfg.d_model, d_hidden_, stream_),
                    "embed", error)) {
@@ -423,6 +423,17 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   const bool dense_sparse_mode =
       (cfg.indexer_top_k == 0) || (total_kv <= n_attend);
   const bool use_pool = !dense_sparse_mode && (total_kv > pool_size);
+  if (!dense_sparse_mode) {
+    // Sink/recent keys depend only on positions, not on the layer: compute
+    // them once for all rows; each sub-chunk's top-k fills the front.
+    if (!CheckKernel(
+            kolibri_append_always_keys(d_attend_keys_, d_pos_, n,
+                                       cfg.indexer_top_k, cfg.n_sink,
+                                       cfg.n_recent, stream_),
+            "append_always_keys", error)) {
+      return false;
+    }
+  }
 
   const auto& layers = model_.layers();
   for (std::uint32_t il = 0; il < cfg.n_layer; ++il) {
@@ -481,22 +492,20 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       // unmodified ring cache), then store only the final min(n, n_swa) rows.
       const std::uint32_t tail_off = (n > cfg.n_swa) ? (n - cfg.n_swa) : 0u;
       const std::uint32_t tail_n = n - tail_off;
-      if (!CheckKernel(kolibri_rope_neox(d_q_, d_pos_, n, cfg.n_head,
-                                         cfg.head_dim, cfg.rope_freq_base,
-                                         stream_),
-                       "q_rope", error) ||
-          !CheckKernel(kolibri_rope_neox(d_k_, d_pos_, n, cfg.n_head_kv,
-                                         cfg.head_dim, cfg.rope_freq_base,
-                                         stream_),
-                       "k_rope", error) ||
+      if (!CheckKernel(kolibri_rope_neox_qk(d_q_, d_k_, d_rope_table_, n,
+                                            cfg.n_head, cfg.n_head_kv,
+                                            cfg.head_dim, stream_),
+                       "rope_qk", error) ||
           !CheckKernel(
               kolibri_swa_attention(d_q_, swa_k_[L.swa_slot],
                                     swa_v_[L.swa_slot], d_k_, d_v_, pos_start,
                                     cfg.n_swa, d_pos_, attn_scale, d_attn_out_,
                                     n, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
                                     cfg.n_swa, stream_),
-              "swa_attention", error) ||
-          !CheckKernel(
+              "swa_attention", error)) {
+        return false;
+      }
+      if (!CheckKernel(
               kolibri_kv_store_f16(
                   d_k_ + static_cast<std::size_t>(tail_off) * kv_dim,
                   d_v_ + static_cast<std::size_t>(tail_off) * kv_dim,
@@ -553,16 +562,11 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
               d_pool_blocks_ +
               static_cast<std::size_t>(off) * cfg.pool_top_k_blocks;
 
-          if (!CheckKernel(kolibri_extract_q_route(q_sub, d_q_route_, sn,
-                                                   cfg.n_head, n_route,
-                                                   cfg.head_dim, stream_),
-                           "extract_q_route", error)) {
-            return false;
-          }
           if (L.is_indexer && use_pool) {
             if (!CheckKernel(
-                    kolibri_score_blocks(d_q_route_, sparse_k_blk_[kv_slot],
-                                         pos_sub, d_scores_, sn, n_blk, n_route,
+                    kolibri_score_blocks(q_sub, cfg.n_head,
+                                         sparse_k_blk_[kv_slot], pos_sub,
+                                         d_scores_, sn, n_blk, n_route,
                                          cfg.head_dim, cfg.pool_block_size,
                                          stream_),
                     "score_blocks", error) ||
@@ -575,7 +579,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
             }
           }
           if (!CheckKernel(
-                  kolibri_score_keys(d_q_route_, sparse_k_[kv_slot],
+                  kolibri_score_keys(q_sub, cfg.n_head, sparse_k_[kv_slot],
                                      use_pool ? pool_sub : nullptr, pos_sub,
                                      d_scores_, d_cand_keys_, sn, n_cand,
                                      cfg.n_head_kv, n_route, cfg.head_dim,
@@ -583,19 +587,18 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                                      cfg.n_recent, use_pool ? 1 : 0, stream_),
                   "score_keys", error) ||
               !CheckKernel(
-                  kolibri_topk_radix(d_scores_, d_cand_keys_, d_attend_keys_,
-                                     sn, n_cand, cfg.indexer_top_k, n_attend,
-                                     stream_),
+                  kolibri_topk_radix(
+                      d_scores_, d_cand_keys_,
+                      d_attend_keys_ +
+                          static_cast<std::size_t>(off) * n_attend,
+                      sn, n_cand, cfg.indexer_top_k, n_attend, stream_),
                   "topk_keys", error) ||
-              !CheckKernel(
-                  kolibri_append_always_keys(d_attend_keys_, pos_sub, sn,
-                                             cfg.indexer_top_k, cfg.n_sink,
-                                             cfg.n_recent, stream_),
-                  "append_always_keys", error) ||
               !CheckKernel(
                   kolibri_sparse_gqa_attention(
                       q_sub, sparse_k_[kv_slot], sparse_v_[kv_slot],
-                      d_attend_keys_, n_attend, pos_sub, attn_scale, out_sub,
+                      d_attend_keys_ +
+                          static_cast<std::size_t>(off) * n_attend,
+                      n_attend, pos_sub, attn_scale, out_sub,
                       sn, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
                       /*dense_mode=*/0, stream_),
                   "sparse_gqa_attention", error)) {
@@ -604,6 +607,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         }
       }
     }
+
 
     // 3. Output projection Wo + fused post_attention_norm + residual add
     const std::uint16_t* attn_h = nullptr;
@@ -1003,7 +1007,6 @@ bool Session::Step(std::int32_t token, std::string* error) {
 
 bool Session::VerifyTokens(std::span<const std::int32_t> tokens,
                            std::string* error) {
-  const auto& cfg = model_.config();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   if (n == 0 || n > kVerifyMax) {
     if (error) *error = "kolibri1: VerifyTokens count out of range";
@@ -1015,29 +1018,6 @@ bool Session::VerifyTokens(std::span<const std::int32_t> tokens,
   }
   if (write_hook_ != nullptr) {
     write_hook_(write_hook_data_, position_, position_ + n);
-  }
-
-  // Save the SWA ring rows that positions [position_ .. position_+n-1] will
-  // overwrite so Keep(kept < n) can restore them cleanly if the ring wrapped.
-  verify_pos_start_ = position_;
-  const std::size_t row_elems =
-      static_cast<std::size_t>(cfg.n_head_kv) * cfg.head_dim;
-  const std::size_t row_bytes = row_elems * sizeof(std::uint16_t);
-  if (n > 1) {
-    for (std::uint32_t s = 0; s < cfg.n_swa_layers; ++s) {
-      for (std::uint32_t t = 1; t < n; ++t) {
-        const std::uint32_t slot = (position_ + t) % cfg.n_swa;
-        if (hipMemcpyAsync(swa_k_backup_[s] + t * row_elems,
-                           swa_k_[s] + slot * row_elems, row_bytes,
-                           hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
-            hipMemcpyAsync(swa_v_backup_[s] + t * row_elems,
-                           swa_v_[s] + slot * row_elems, row_bytes,
-                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-          if (error) *error = "kolibri1: SWA verify backup failed";
-          return false;
-        }
-      }
-    }
   }
 
   verify_tokens_.assign(tokens.begin(), tokens.end());
@@ -1056,36 +1036,10 @@ std::span<const float> Session::PassLogits(std::uint32_t index) const {
 }
 
 bool Session::Keep(std::uint32_t kept, std::string* error) {
-  const auto& cfg = model_.config();
   const std::uint32_t total = static_cast<std::uint32_t>(verify_tokens_.size());
   if (kept == 0 || kept > total) {
     if (error) *error = "kolibri1: invalid Keep(kept) count";
     return false;
-  }
-
-  // Restore overwritten SWA ring slots for rejected draft positions [kept..total)
-  if (kept < total) {
-    const std::size_t row_elems =
-        static_cast<std::size_t>(cfg.n_head_kv) * cfg.head_dim;
-    const std::size_t row_bytes = row_elems * sizeof(std::uint16_t);
-    for (std::uint32_t s = 0; s < cfg.n_swa_layers; ++s) {
-      for (std::uint32_t t = kept; t < total; ++t) {
-        const std::uint32_t slot = (verify_pos_start_ + t) % cfg.n_swa;
-        if (hipMemcpyAsync(swa_k_[s] + slot * row_elems,
-                           swa_k_backup_[s] + t * row_elems, row_bytes,
-                           hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
-            hipMemcpyAsync(swa_v_[s] + slot * row_elems,
-                           swa_v_backup_[s] + t * row_elems, row_bytes,
-                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-          if (error) *error = "kolibri1: SWA verify restore failed";
-          return false;
-        }
-      }
-    }
-    if (hipStreamSynchronize(stream_) != hipSuccess) {
-      if (error) *error = "kolibri1: SWA verify restore sync failed";
-      return false;
-    }
   }
 
   history_.insert(history_.end(), verify_tokens_.begin(),
