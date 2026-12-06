@@ -64,6 +64,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_kolibri1_hip
     gufo_kolibri1
+    gufo_ext_cache
     gufo_ext_runtime
     gufo_ext_hip
 )

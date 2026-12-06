@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "kolibri1",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api_version": ">= 0.3.29",
   "entry": "kolibri1_register",
   "registration_target": "gufo_kolibri1",

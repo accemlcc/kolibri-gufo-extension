@@ -26,7 +26,7 @@ Matches Aleph Alpha's reference specification (`ggml-org/llama.cpp#32891`):
 |---|---:|---:|---:|---:|---|
 | Short Chat (DE) | 57 | 315.2 tok/s | 57.8 tok/s | 104.6 MiB | Coherent German, clean EOS |
 | Reasoning (`<think>`) | 71 | 468.7 tok/s | 53.2 tok/s | 104.6 MiB | Exact letter count |
-| 32K Needle-in-a-Haystack | 31,429 | 667.3 tok/s | 37.4 tok/s | 299.1 MiB | Exact needle retrieval |
+| 32K Needle-in-a-Haystack | 31,429 | 708.8 tok/s | 38.0 tok/s | 323.5 MiB | Exact needle retrieval |
 | 128K Needle-in-a-Haystack | 125,954 | 603.1 tok/s | 37.1 tok/s | 1,073.1 MiB | Exact needle retrieval (O(1) decode) |
 
 ## Build & Test
