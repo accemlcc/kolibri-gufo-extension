@@ -1,6 +1,9 @@
 #include "chat_template.hpp"
 
 #include <cstddef>
+#include <list>
+#include <mutex>
+#include <unordered_map>
 #include <gufo/ext/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -57,11 +60,31 @@ std::string ToolJson(const ext::ChatTool& tool) {
   return wrapper.tojson(json::Value::Numbers::kAsParsed);
 }
 
+std::mutex g_memo_mu;
+std::unordered_map<std::string, std::list<std::pair<std::string, std::string>>::iterator> g_memo_index;
+std::list<std::pair<std::string, std::string>> g_memo_lru;  // newest first: key, raw arguments
+std::size_t g_memo_bytes = 0;
+constexpr std::size_t kMemoMaxBytes = 64u << 20;
+constexpr std::size_t kMemoMaxEntries = 8192;
+
+std::string MemoKey(std::string_view name, std::string_view canonical_json) {
+  std::string key(name);
+  key += '\x1f';
+  key += canonical_json;
+  return key;
+}
+
+std::string Recalled(const std::string& name, const json::Value& obj) {
+  std::string canonical = obj.tojson(json::Value::Numbers::kAsParsed);
+  std::string raw;
+  if (RecallToolArguments(name, canonical, &raw)) return raw;
+  return canonical;
+}
+
 std::string ToolArgumentsJson(const ChatMessage::ToolCall& call) {
   if (call.partial_arguments.has_value() && !call.partial_arguments->empty()) {
     try {
-      return json::parse(*call.partial_arguments)
-          .tojson(json::Value::Numbers::kAsParsed);
+      return Recalled(call.name, json::parse(*call.partial_arguments));
     } catch (...) {
       return *call.partial_arguments;
     }
@@ -78,7 +101,7 @@ std::string ToolArgumentsJson(const ChatMessage::ToolCall& call) {
       }
     }
   }
-  return obj.tojson(json::Value::Numbers::kAsParsed);
+  return Recalled(call.name, obj);
 }
 
 class Writer {
@@ -150,6 +173,37 @@ std::string_view ReasoningSentence(const ReasoningOptions& r,
 }
 
 }  // namespace
+
+void RememberToolArguments(std::string_view name, std::string_view canonical_json,
+                           std::string_view raw) {
+  if (raw.empty() || raw.size() > (8u << 20)) return;
+  const std::string key = MemoKey(name, canonical_json);
+  std::lock_guard<std::mutex> lock(g_memo_mu);
+  if (auto it = g_memo_index.find(key); it != g_memo_index.end()) {
+    g_memo_bytes -= it->second->first.size() + it->second->second.size();
+    g_memo_lru.erase(it->second);
+    g_memo_index.erase(it);
+  }
+  g_memo_lru.emplace_front(key, std::string(raw));
+  g_memo_index[key] = g_memo_lru.begin();
+  g_memo_bytes += key.size() + raw.size();
+  while (g_memo_lru.size() > kMemoMaxEntries || g_memo_bytes > kMemoMaxBytes) {
+    auto& last = g_memo_lru.back();
+    g_memo_bytes -= last.first.size() + last.second.size();
+    g_memo_index.erase(last.first);
+    g_memo_lru.pop_back();
+  }
+}
+
+bool RecallToolArguments(std::string_view name, std::string_view canonical_json, std::string* raw) {
+  const std::string key = MemoKey(name, canonical_json);
+  std::lock_guard<std::mutex> lock(g_memo_mu);
+  const auto it = g_memo_index.find(key);
+  if (it == g_memo_index.end()) return false;
+  *raw = it->second->second;
+  return true;
+}
+
 
 std::string RenderChat(const ext::ChatRequest& request,
                        std::vector<ContentSpan>* content_spans,

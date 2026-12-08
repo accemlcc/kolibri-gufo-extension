@@ -81,6 +81,9 @@ std::vector<std::uint8_t> ProcessIdentity(const void* model,
   return {canonical.begin(), canonical.end()};
 }
 
+// Sessions decoded together in one pass (the shared operations take up to 16 columns, so 16 is the limit).
+constexpr std::size_t kMaxBatchWidth = Session::kVerifyMax;
+
 class Kolibri1TextRunnerState final : public TextRunnerState {
  public:
   Kolibri1TextRunnerState(Session& session, cache::Adapter& adapter,
@@ -211,19 +214,19 @@ class Kolibri1TextRunner final : public HipTextModelRunner {
             TextRunnerCapabilities{
                 .supports_vision = false,
                 .incremental_prefill = true,
-                .final_token_advance_required = false,
+                .final_token_advance_required = true,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = true,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 1,
+                .batched_multi_token_decode = true,
+                .batched_multi_token_decode_max_width = kMaxBatchWidth,
                 .prefix_reuse = true,
                 .in_pass_checkpoint = false,
                 .max_in_pass_checkpoints = 0,
             },
         .sampling_defaults = SamplingDefaults(),
         .scheduling = {.pass_tokens = Session::kPrefillMax,
-                       .max_layer_groups = 1,
-                       .max_yield_decode_width = 1},
+                       .max_layer_groups = 8,
+                       .max_yield_decode_width = kMaxBatchWidth},
     };
   }
 
@@ -251,7 +254,66 @@ class Kolibri1TextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    std::vector<TextExecutionPlan> plans{{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    for (std::size_t width = 2; width <= kMaxBatchWidth; ++width) {
+      plans.push_back({.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
+    }
+    return plans;
+  }
+
+  // One decode step of several sessions in one pass: the weights are read once for all of them (no
+  // prompt-lookup drafting in a batch; a session that decodes alone still drafts).
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    if (decodes.size() < 2) return TextModelRunner::DecodeBatch(decodes);
+    const std::size_t count = decodes.size();
+    std::vector<TextDecodeStep> steps(count);
+    std::vector<sampling::SamplerState> work;
+    work.reserve(count);
+    std::vector<Session*> sessions;
+    std::vector<std::int32_t> tokens;
+    std::vector<std::size_t> index;
+    for (std::size_t i = 0; i < count; ++i) {
+      auto& kolibri = RequireState(decodes[i].state.get());
+      work.emplace_back(decodes[i].sampler.get());
+      if (decodes[i].max_tokens == 0) continue;
+      if (kolibri.position() >= max_context_) {
+        steps[i].stop = true;
+        continue;
+      }
+      TextDecodeSelection anchor = Select(kolibri, work[i]);
+      if (anchor.stop) {
+        steps[i].stop = true;
+        steps[i].terminal_logprobs = std::move(anchor.logprobs);
+        decodes[i].sampler.get().CopyDrawStateFrom(work[i]);
+        continue;
+      }
+      tokens.push_back(static_cast<std::int32_t>(anchor.token));
+      sessions.push_back(&kolibri.session());
+      index.push_back(i);
+      steps[i].selections.push_back(std::move(anchor));
+    }
+    std::string error;
+    if (sessions.size() >= 2) {
+      if (!Session::StepBatch(sessions, tokens, &error)) {
+        throw std::runtime_error("Kolibri 1.1 batched decode failed: " + error);
+      }
+    } else if (sessions.size() == 1) {
+      if (!sessions[0]->Step(tokens[0], &error)) {
+        throw std::runtime_error("Kolibri 1.1 decode failed: " + error);
+      }
+    }
+    for (std::size_t k = 0; k < index.size(); ++k) {
+      const std::size_t i = index[k];
+      auto& kolibri = RequireState(decodes[i].state.get());
+      kolibri.set_position(sessions[k]->position());
+      decodes[i].sampler.get().CopyDrawStateFrom(work[i]);
+      if (sessions.size() >= 2) {
+        steps[i].execution_plan = TextExecutionPlan{.kind = TextExecutionPlanKind::kBatched,
+                                                    .physical_width = sessions.size()};
+      }
+    }
+    return steps;
   }
 
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
@@ -309,8 +371,13 @@ class Kolibri1TextRunner final : public HipTextModelRunner {
         RunnerTokens(model_->tokenizer().EncodeWithSpecials(rendered, spans));
     if (tokens.empty()) return std::nullopt;
     TextPreparedPrompt prepared{std::move(tokens), nullptr};
-    prepared.cache_prefix_tokens = model_->tokenizer().TokensBefore(
-        rendered, stable, prepared.tokens.size(), spans);
+    // The whole prompt counts as stable. The renderer's `stable` ends where the think block of the current turn's first
+    // assistant message begins (a later user turn drops that block), and Gufo keeps a session's state only up to this
+    // prefix. Kolibri cannot restore a state at such a boundary (no in-pass checkpoint), so every request of a tool loop
+    // read the whole conversation again. With the whole prompt kept, the next request of the loop continues the live
+    // state; a user turn that drops a think block reads the conversation again, as before.
+    (void)stable;
+    prepared.cache_prefix_tokens = prepared.tokens.size();
     return prepared;
   }
 
@@ -347,6 +414,15 @@ class Kolibri1TextRunner final : public HipTextModelRunner {
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
     kolibri.lookup().BeginRequest();
     std::string error;
+    // beside decoding sessions the host splits the pass into layer groups and decodes between them
+    struct YieldScope {
+      Session& session;
+      YieldScope(Session& s, const TextRunnerState& st) : session(s) {
+        if (st.prefill_yield_groups() > 1)
+          session.SetPrefillYield(st.prefill_yield_groups(), [&st] { st.YieldPrefill(); });
+      }
+      ~YieldScope() { session.SetPrefillYield(1, {}); }
+    } yield_scope(kolibri.session(), state);
     if (!kolibri.session().Prompt(tokens, &error)) {
       throw std::runtime_error("Kolibri 1.1 prefill failed: " + error);
     }

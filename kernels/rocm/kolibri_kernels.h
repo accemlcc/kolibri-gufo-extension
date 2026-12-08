@@ -38,6 +38,21 @@ int kolibri_rms_norm_add(const float* x, const float* weight, const float* res,
                          float* out, uint32_t rows, uint32_t dim, float eps,
                          hipStream_t stream);
 
+/* hidden = RMSNorm(x + sum_j slots[row][j]) * post_w + hidden, then (next_w != NULL)
+ * norm_out = RMSNorm(hidden) * next_w; bit-identical to sum_slots_add + rms_norm_add + rms_norm.
+ * slots may be NULL (k_slots ignored); x is not written; dim <= 4096. */
+int kolibri_norm_add_norm(const float* x, const float* slots, uint32_t k_slots,
+                          const float* post_w, float* hidden, const float* next_w,
+                          float* norm_out, uint32_t rows, uint32_t dim, float eps,
+                          hipStream_t stream);
+/* Prefill variant: the expert rows are binary16 (slots_h may be NULL), next_w / norm_out / norm_out_h are
+ * required and norm_out_h receives the binary16 copy of norm_out; bit-identical to sum_slots_add_f16 +
+ * rms_norm_add + rms_norm + cast_f32_to_f16. */
+int kolibri_norm_add_norm_h(const float* x, const uint16_t* slots_h, uint32_t k_slots,
+                            const float* post_w, float* hidden, const float* next_w,
+                            float* norm_out, uint16_t* norm_out_h, uint32_t rows, uint32_t dim,
+                            float eps, hipStream_t stream);
+
 /* Row-wise argmax: out_ids[r] = argmax_{i < dim} logits[r, i]. */
 int kolibri_argmax(const float* logits, uint32_t rows, uint32_t dim,
                    int32_t* out_ids, hipStream_t stream);
@@ -149,6 +164,13 @@ int kolibri_rope_neox_qk(float* q, float* k, const float* table, uint32_t n,
                          uint32_t q_heads, uint32_t k_heads,
                          uint32_t head_dim, hipStream_t stream);
 
+/* RMSNorm of every Q / K head row (weights q_w / k_w), then, when `table` is not NULL, the
+ * half-split NeoX rotation of the rope table; head_dim == 128. Bit-identical to kolibri_rms_norm on
+ * q and k followed by kolibri_rope_neox_qk. k may be NULL when k_heads == 0. */
+int kolibri_qk_norm_rope(float* q, float* k, const float* q_w, const float* k_w,
+                         const float* table, uint32_t n, uint32_t q_heads, uint32_t k_heads,
+                         uint32_t head_dim, float eps, hipStream_t stream);
+
 /* Exact group-16 NVFP4 (E2M1 + E4M3 scale) rounding matching ggml_round_nvfp4. */
 int kolibri_round_nvfp4(const float* src, float* dst, uint64_t count,
                         hipStream_t stream);
@@ -191,6 +213,35 @@ int kolibri_update_block_keys(const uint16_t* k_cache, uint16_t* k_blk_cache,
  * k_cur/v_cur (FP32, staged as FP16) and keys with kp < pos_start are read
  * from the unmodified ring cache, allowing arbitrarily large prefill chunks
  * without ring-buffer overwrite corruption. */
+/* Split-KV variant for decode (n <= 16): `part` is scratch of at least
+ * 192*12*132 floats (nullptr = single block per KV head, as the plain call). */
+/* Prefill (n > 16 tokens) with binary16 output [n][n_head * 128]: bit-identical to the float result
+ * followed by kolibri_cast_f32_to_f16. */
+int kolibri_swa_attention_h(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
+                            const float* k_cur, const float* v_cur, uint32_t pos_start,
+                            uint32_t ring, const int32_t* pos, float scale, uint16_t* out_h,
+                            uint32_t n, uint32_t n_head, uint32_t n_kv_head, uint32_t head_dim,
+                            uint32_t window, hipStream_t stream);
+int kolibri_sparse_gqa_attention_h(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
+                                   const int32_t* attend_keys, uint32_t n_attend, const int32_t* pos,
+                                   float scale, uint16_t* out_h, uint32_t n, uint32_t n_head,
+                                   uint32_t n_kv_head, uint32_t head_dim, int dense_mode,
+                                   hipStream_t stream);
+int kolibri_swa_attention2(const float* q, const uint16_t* k_cache,
+                           const uint16_t* v_cache, const float* k_cur,
+                           const float* v_cur, uint32_t pos_start,
+                           uint32_t ring, const int32_t* pos, float scale,
+                           float* out, uint32_t n, uint32_t n_head,
+                           uint32_t n_kv_head, uint32_t head_dim,
+                           uint32_t window, float* part, hipStream_t stream);
+int kolibri_sparse_gqa_attention2(const float* q, const uint16_t* k_cache,
+                                  const uint16_t* v_cache,
+                                  const int32_t* attend_keys, uint32_t n_attend,
+                                  const int32_t* pos, float scale, float* out,
+                                  uint32_t n, uint32_t n_head,
+                                  uint32_t n_kv_head, uint32_t head_dim,
+                                  int dense_mode, float* part,
+                                  hipStream_t stream);
 int kolibri_swa_attention(const float* q, const uint16_t* k_cache,
                           const uint16_t* v_cache, const float* k_cur,
                           const float* v_cur, uint32_t pos_start, uint32_t ring,
@@ -223,6 +274,20 @@ int kolibri_score_keys(const float* q, uint32_t n_head,
                        uint32_t n_route, uint32_t head_dim,
                        uint32_t block_size, uint32_t n_sink, uint32_t n_recent,
                        int use_pool, hipStream_t stream);
+
+/* Prefill key scoring on WMMA tiles of 16 tokens (block_size == 16): same scores and
+ * candidate layout as kolibri_score_keys. With a pool, slotmap[token * slot_stride + block]
+ * must hold the slot of the block in the token's pool row (kolibri_slotmap_build), n_blk is
+ * the number of key blocks (ceil(total keys / 16)). */
+int kolibri_slotmap_build(const int32_t* pool_blocks, uint16_t* slotmap, uint32_t n,
+                          uint32_t n_pool_blocks, uint32_t stride, hipStream_t stream);
+int kolibri_score_keys_wmma(const float* q, uint32_t n_head, const uint16_t* k_cache,
+                            const int32_t* pool_blocks, const uint16_t* slotmap,
+                            const int32_t* pos, float* scores, int32_t* cand_keys,
+                            uint32_t n, uint32_t n_cand, uint32_t n_kv_head,
+                            uint32_t n_route, uint32_t head_dim, uint32_t block_size,
+                            uint32_t n_sink, uint32_t n_recent, int use_pool,
+                            uint32_t n_blk, uint32_t slot_stride, hipStream_t stream);
 
 /* Exact deterministic GPU radix top-k over n rows of count floats.
  * Writes top k indices (0..count-1, or -1 if fewer than k finite scores) to

@@ -258,6 +258,56 @@ __global__ void RmsNormAddKernel(const float* __restrict__ x,
   }
 }
 
+// hidden = RMSNorm(x [+ sum of k_slots expert rows]) * post_w + hidden, then (optional) the next
+// norm: norm_out = RMSNorm(hidden) * next_w. One block per row; the same reductions in the same
+// order as SumSlotsAddKernel + RmsNormAddKernel + RmsNormKernel, so the result is bit-identical to
+// that chain. x is not written. dim <= 4096.
+__global__ void NormAddNormKernel(const float* __restrict__ x, const float* __restrict__ slots,
+                                  const _Float16* __restrict__ slots_h,
+                                  uint32_t k_slots, const float* __restrict__ post_w,
+                                  float* __restrict__ hidden, const float* __restrict__ next_w,
+                                  float* __restrict__ norm_out,
+                                  _Float16* __restrict__ norm_out_h, uint32_t dim, float eps) {
+  __shared__ float scratch[32];
+  const uint64_t base = (uint64_t)blockIdx.x * dim;
+  float v[16];
+  float ss = 0.0f;
+  uint32_t n_el = 0;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x, ++n_el) {
+    float sv = x[base + i];
+    if (slots != nullptr) {
+      const float* sb = slots + (uint64_t)blockIdx.x * k_slots * dim + i;
+      for (uint32_t j = 0; j < k_slots; ++j) sv += sb[(uint64_t)j * dim];
+    } else if (slots_h != nullptr) {  // half-precision expert rows (prefill), same order of additions
+      const _Float16* sb = slots_h + (uint64_t)blockIdx.x * k_slots * dim + i;
+      for (uint32_t j = 0; j < k_slots; ++j) sv += static_cast<float>(sb[(uint64_t)j * dim]);
+    }
+    v[n_el] = sv;
+    ss += sv * sv;
+  }
+  ss = BlockSum(ss, scratch);
+  const float scale = rsqrtf(ss / (float)dim + eps);
+  float ss2 = 0.0f;
+  n_el = 0;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x, ++n_el) {
+    const float t = v[n_el] * scale;
+    const float hv = (post_w ? t * post_w[i] : t) + hidden[base + i];
+    hidden[base + i] = hv;
+    v[n_el] = hv;
+    ss2 += hv * hv;
+  }
+  if (next_w == nullptr) return;
+  ss2 = BlockSum(ss2, scratch);
+  const float scale2 = rsqrtf(ss2 / (float)dim + eps);
+  n_el = 0;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x, ++n_el) {
+    const float t = v[n_el] * scale2;
+    const float nv = next_w ? t * next_w[i] : t;
+    norm_out[base + i] = nv;
+    if (norm_out_h != nullptr) norm_out_h[base + i] = static_cast<_Float16>(nv);
+  }
+}
+
 __global__ void ArgmaxKernel(const float* __restrict__ logits, uint32_t dim,
                              int32_t* __restrict__ out_ids) {
   __shared__ float s_val[8];
@@ -371,7 +421,78 @@ __global__ void CastF32ToF16Kernel(const float* __restrict__ src,
   }
 }
 
-// Tiled FP32 GEMM C[n][m] = A[n][k] * B[m][k]^T (16x16x16 tiles).
+// FP32 GEMM C[n][m] = A[n][k] * B[m][k]^T, 128 (tokens) x 64 (outputs) x 16 tiles, 8 x 4 outputs per
+// thread (256 threads), plain FP32 FMAs in ascending k (no reduced precision); any n, m, k.
+__global__ void __launch_bounds__(256)
+    Sgemm64Kernel(const float* __restrict__ a, const float* __restrict__ b,
+                  float* __restrict__ c, uint32_t n, uint32_t m, uint32_t k) {
+  constexpr uint32_t BM = 128, BN = 64, BK = 16;
+  __shared__ __attribute__((aligned(16))) float sa[BK][BM + 4];
+  __shared__ __attribute__((aligned(16))) float sb[BK][BN + 4];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t tx = tid & 15u, ty = tid >> 4u;  // 4 outputs (cols) x 8 tokens (rows)
+  const uint32_t row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+  const uint32_t lr = tid >> 2u, lk = (tid & 3u) * 4u;  // A: rows lr and lr + 64; B: row lr
+  float acc[8][4] = {};
+  for (uint32_t k0 = 0; k0 < k; k0 += BK) {
+    float va[2][4] = {}, vb[4] = {};
+    const uint32_t ra0 = row0 + lr, ra1 = row0 + lr + 64u, rb = col0 + lr;
+    if (k0 + lk + 3u < k && (k & 3u) == 0u) {
+      if (ra0 < n) {
+        const float4 t = *reinterpret_cast<const float4*>(a + (uint64_t)ra0 * k + k0 + lk);
+        va[0][0] = t.x; va[0][1] = t.y; va[0][2] = t.z; va[0][3] = t.w;
+      }
+      if (ra1 < n) {
+        const float4 t = *reinterpret_cast<const float4*>(a + (uint64_t)ra1 * k + k0 + lk);
+        va[1][0] = t.x; va[1][1] = t.y; va[1][2] = t.z; va[1][3] = t.w;
+      }
+      if (rb < m) {
+        const float4 t = *reinterpret_cast<const float4*>(b + (uint64_t)rb * k + k0 + lk);
+        vb[0] = t.x; vb[1] = t.y; vb[2] = t.z; vb[3] = t.w;
+      }
+    } else {
+      for (uint32_t i = 0; i < 4u; ++i) {
+        if (k0 + lk + i < k) {
+          if (ra0 < n) va[0][i] = a[(uint64_t)ra0 * k + k0 + lk + i];
+          if (ra1 < n) va[1][i] = a[(uint64_t)ra1 * k + k0 + lk + i];
+          if (rb < m) vb[i] = b[(uint64_t)rb * k + k0 + lk + i];
+        }
+      }
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+      sa[lk + i][lr] = va[0][i];
+      sa[lk + i][lr + 64u] = va[1][i];
+      sb[lk + i][lr] = vb[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t kk = 0; kk < BK; ++kk) {
+      const float4 a0 = *reinterpret_cast<const float4*>(&sa[kk][ty * 8u]);
+      const float4 a1 = *reinterpret_cast<const float4*>(&sa[kk][ty * 8u + 4u]);
+      const float4 b4 = *reinterpret_cast<const float4*>(&sb[kk][tx * 4u]);
+      const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      const float bv[4] = {b4.x, b4.y, b4.z, b4.w};
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; ++i)
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < 8u; ++i) {
+    const uint32_t row = row0 + ty * 8u + i;
+    if (row >= n) continue;
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+      const uint32_t col = col0 + tx * 4u + j;
+      if (col < m) c[(uint64_t)row * m + col] = acc[i][j];
+    }
+  }
+}
+
+// Tiled FP32 GEMM C[n][m] = A[n][k] * B[m][k]^T (16x16x16 tiles), small shapes.
 __global__ void SgemmNtKernel(const float* __restrict__ a,
                               const float* __restrict__ b,
                               float* __restrict__ c, uint32_t n, uint32_t m,
@@ -579,6 +700,67 @@ __global__ void RouteSigmoidKernel(const float* __restrict__ logits,
   }
 }
 
+// One warp per token (four tokens per 128-thread block): every lane keeps 16 expert
+// scores in registers and the top-k is k rounds of a warp-wide argmax, so there is no
+// shared memory and no block barrier. Same selection (ties: lowest index) and the same
+// weights as RouteSigmoidKernel; n_experts <= 512, top_k <= 64.
+__global__ void __launch_bounds__(128)
+    RouteSigmoidWarpKernel(const float* __restrict__ logits,
+                           const float* __restrict__ bias,
+                           int32_t* __restrict__ ids,
+                           float* __restrict__ weights, uint32_t n,
+                           uint32_t n_experts, uint32_t top_k, int norm) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t t = blockIdx.x * 4u + (threadIdx.x >> 5u);
+  if (t >= n) return;
+  const float* lrow = logits + (uint64_t)t * n_experts;
+  float v[16];
+#pragma unroll
+  for (uint32_t j = 0; j < 16u; ++j) {
+    const uint32_t e = lane + 32u * j;
+    v[j] = (e < n_experts) ? lrow[e] + (bias ? bias[e] : 0.0f) : -INFINITY;
+  }
+  float hold_lo = 0.0f, hold_hi = 0.0f, sum = 0.0f;
+  int32_t* out_ids = ids + (uint64_t)t * top_k;
+  for (uint32_t k = 0; k < top_k; ++k) {
+    float best_v = v[0];
+    int32_t best_i = static_cast<int32_t>(lane);
+#pragma unroll
+    for (uint32_t j = 1; j < 16u; ++j) {
+      if (v[j] > best_v) {
+        best_v = v[j];
+        best_i = static_cast<int32_t>(lane + 32u * j);
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor(best_v, off, 32);
+      const int32_t oi = __shfl_xor(best_i, off, 32);
+      if (ov > best_v || (ov == best_v && oi < best_i)) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+    const float w = Sigmoid(lrow[best_i]);
+    sum += w;
+    if (lane == 0) out_ids[k] = best_i;
+    if (lane == (k & 31u)) {
+      if (k < 32u) hold_lo = w; else hold_hi = w;
+    }
+    if (lane == (static_cast<uint32_t>(best_i) & 31u)) {
+      const uint32_t j = static_cast<uint32_t>(best_i) >> 5u;
+#pragma unroll
+      for (uint32_t jj = 0; jj < 16u; ++jj) {
+        if (jj == j) v[jj] = -INFINITY;
+      }
+    }
+  }
+  const float inv = norm ? ((sum > 0.0f) ? (1.0f / sum) : 0.0f) : 1.0f;
+  float* out_w = weights + (uint64_t)t * top_k;
+  if (lane < top_k) out_w[lane] = hold_lo * inv;
+  if (lane + 32u < top_k) out_w[lane + 32u] = hold_hi * inv;
+}
+
 // ---------------------------------------------------------------- NeoX RoPE
 
 // Per-token sin/cos table for half-split NeoX RoPE, computed once per chunk
@@ -625,6 +807,46 @@ __global__ void RopeNeoxQKKernel(float* __restrict__ q, float* __restrict__ k,
   const float x1 = row[i + half];
   row[i] = x0 * c - x1 * s;
   row[i + half] = x0 * s + x1 * c;
+}
+
+// Per-head RMSNorm of Q and K followed by the half-split NeoX rotation (table == nullptr: no
+// rotation, the NoPE layers), one 128-thread block per (token, head); bit-identical to
+// rms_norm(q), rms_norm(k) and rope_neox_qk run one after the other (head_dim == 128).
+__global__ void __launch_bounds__(128)
+    QkNormRopeKernel(float* __restrict__ q, float* __restrict__ k,
+                     const float* __restrict__ q_w, const float* __restrict__ k_w,
+                     const float* __restrict__ table, uint32_t q_heads,
+                     uint32_t k_heads, float eps, uint32_t dim) {
+  __shared__ float scratch[32];
+  __shared__ float row_s[128];
+  const uint32_t t = blockIdx.y;
+  const uint32_t h = blockIdx.x;
+  const bool is_q = h < q_heads;
+  float* row = is_q ? q + ((uint64_t)t * q_heads + h) * 128u
+                    : k + ((uint64_t)t * k_heads + (h - q_heads)) * 128u;
+  const float* w = is_q ? q_w : k_w;
+  const uint32_t i = threadIdx.x;
+  const float xv = row[i];
+  float ss = xv * xv;
+  ss = BlockSum(ss, scratch);
+  const float scale = rsqrtf(ss / (float)dim + eps);  // runtime dim: the same division as RmsNormKernel
+  const float v = xv * scale;
+  const float y = w ? v * w[i] : v;
+  if (table == nullptr) {
+    row[i] = y;
+    return;
+  }
+  row_s[i] = y;
+  __syncthreads();
+  if (i < 64u) {
+    const float* ts = table + ((uint64_t)t * 64u + i) * 2u;
+    const float sn = ts[0];
+    const float cs = ts[1];
+    const float x0 = row_s[i];
+    const float x1 = row_s[i + 64u];
+    row[i] = x0 * cs - x1 * sn;
+    row[i + 64u] = x0 * sn + x1 * cs;
+  }
 }
 
 // --------------------------------------------------- NVFP4 & KV Cache Store
@@ -769,7 +991,69 @@ __global__ void __launch_bounds__(128)
 // LDS-tiled 12-warp GQA kernel for head_dim = 128, gqa_ratio = 12 (48 / 4).
 // One block of 384 threads handles one (token t, kv_head kvh) across all 12
 // Q heads in that KV group, loading TILE_K=16 K/V rows cooperatively into LDS.
-constexpr uint32_t kGqaTileK = 16;
+constexpr uint32_t kGqaTileK = 24;  // 24 rows x 16 uint4 = 384 loads: one per thread of the 12-warp block
+
+// Online-softmax update of one query head (one warp, 4 dims per lane) with the
+// rows of an LDS tile; rows are taken four at a time so the four dot products
+// and their warp sums overlap. kKeys: skip rows whose s_key < 0 (sparse path).
+template <bool kKeys>
+__device__ __forceinline__ void AttnRows(const _Float16 (*s_k)[128],
+                                         const _Float16 (*s_v)[128],
+                                         const int32_t* s_key, uint32_t rows,
+                                         uint32_t lane, const float4& qv,
+                                         float scale, float& m, float& d,
+                                         float4& acc) {
+  uint32_t r = 0;
+  for (; r + 4u <= rows; r += 4u) {
+    float dot[4];
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+      const float4 kv = LoadHalf4(&s_k[r + j][lane * 4u]);
+      dot[j] = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+      dot[j] = WarpSum(dot[j]) * scale;
+      if (kKeys && s_key[r + j] < 0) dot[j] = -INFINITY;
+    }
+    const float m_new = fmaxf(fmaxf(m, fmaxf(dot[0], dot[1])), fmaxf(dot[2], dot[3]));
+    if (m_new == -INFINITY) continue;
+    const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+    float p[4];
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) p[j] = (dot[j] == -INFINITY) ? 0.0f : expf(dot[j] - m_new);
+    d = d * alpha + ((p[0] + p[1]) + (p[2] + p[3]));
+    float4 a = float4{acc.x * alpha, acc.y * alpha, acc.z * alpha, acc.w * alpha};
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+      if (p[j] != 0.0f) {
+        const float4 vv = LoadHalf4(&s_v[r + j][lane * 4u]);
+        a.x = fmaf(p[j], vv.x, a.x);
+        a.y = fmaf(p[j], vv.y, a.y);
+        a.z = fmaf(p[j], vv.z, a.z);
+        a.w = fmaf(p[j], vv.w, a.w);
+      }
+    }
+    acc = a;
+    m = m_new;
+  }
+  for (; r < rows; ++r) {
+    if (kKeys && s_key[r] < 0) continue;
+    const float4 kv = LoadHalf4(&s_k[r][lane * 4u]);
+    const float4 vv = LoadHalf4(&s_v[r][lane * 4u]);
+    float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+    dot = WarpSum(dot) * scale;
+    const float m_new = fmaxf(m, dot);
+    const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+    const float pv = expf(dot - m_new);
+    d = d * alpha + pv;
+    m = m_new;
+    acc.x = fmaf(acc.x, alpha, pv * vv.x);
+    acc.y = fmaf(acc.y, alpha, pv * vv.y);
+    acc.z = fmaf(acc.z, alpha, pv * vv.z);
+    acc.w = fmaf(acc.w, alpha, pv * vv.w);
+  }
+}
 
 template <uint32_t kGqaRatio>
 __global__ void __launch_bounds__(32 * kGqaRatio)
@@ -780,7 +1064,8 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
                     const float* __restrict__ v_cur, uint32_t pos_start,
                     uint32_t ring, const int32_t* __restrict__ pos, float scale,
                     float* __restrict__ out, uint32_t n_head,
-                    uint32_t n_kv_head, uint32_t window) {
+                    uint32_t n_kv_head, uint32_t window,
+                    float* __restrict__ part, uint32_t nsplit) {
   __shared__ __attribute__((aligned(16))) _Float16 s_k[kGqaTileK][128];
   __shared__ __attribute__((aligned(16))) _Float16 s_v[kGqaTileK][128];
 
@@ -793,7 +1078,17 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
 
   const uint32_t p = static_cast<uint32_t>(pos[t]);
   const uint32_t k_end = p + 1u;
-  const uint32_t k_start = (k_end > window) ? (k_end - window) : 0u;
+  uint32_t k_start = (k_end > window) ? (k_end - window) : 0u;
+  uint32_t k_hi = k_end;
+  const uint32_t sp = blockIdx.z;
+  if (nsplit > 1u) {  // split-KV decode: this block takes one slice of the window
+    const uint32_t len = k_end - k_start;
+    const uint32_t chunk =
+        (((len + nsplit - 1u) / nsplit + kGqaTileK - 1u) / kGqaTileK) * kGqaTileK;
+    const uint32_t lo = k_start + sp * chunk;
+    k_hi = (lo < k_end) ? min(k_end, lo + chunk) : lo;
+    k_start = lo;
+  }
 
   const float4 qv = *reinterpret_cast<const float4*>(
       q + ((uint64_t)t * n_head + h) * 128u + lane * 4u);
@@ -802,12 +1097,12 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
   float d = 0.0f;
   float4 acc = float4{0.0f, 0.0f, 0.0f, 0.0f};
 
-  constexpr uint32_t kVecsPerTile = kGqaTileK * 16u;  // 256 uint4s (8 halfs ea)
+  constexpr uint32_t kVecsPerTile = kGqaTileK * 16u;  // uint4s (8 halfs each)
   const uint64_t kv_stride = (uint64_t)n_kv_head * 128u;
   const uint64_t kvh_off = (uint64_t)kvh * 128u;
 
-  for (uint32_t k0 = k_start; k0 < k_end; k0 += kGqaTileK) {
-    const uint32_t rows = min(kGqaTileK, k_end - k0);
+  for (uint32_t k0 = k_start; k0 < k_hi; k0 += kGqaTileK) {
+    const uint32_t rows = min(kGqaTileK, k_hi - k0);
     if (tid < kVecsPerTile) {
       const uint32_t r = tid >> 4u;
       const uint32_t c = tid & 15u;
@@ -848,24 +1143,19 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
     }
     __syncthreads();
 
-    for (uint32_t r = 0; r < rows; ++r) {
-      const float4 kv = LoadHalf4(&s_k[r][lane * 4u]);
-      const float4 vv = LoadHalf4(&s_v[r][lane * 4u]);
-      float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
-      dot = WarpSum(dot) * scale;
-      const float m_new = fmaxf(m, dot);
-      const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
-      const float pv = expf(dot - m_new);
-      d = d * alpha + pv;
-      m = m_new;
-      acc.x = fmaf(acc.x, alpha, pv * vv.x);
-      acc.y = fmaf(acc.y, alpha, pv * vv.y);
-      acc.z = fmaf(acc.z, alpha, pv * vv.z);
-      acc.w = fmaf(acc.w, alpha, pv * vv.w);
-    }
+    AttnRows<false>(s_k, s_v, nullptr, rows, lane, qv, scale, m, d, acc);
     __syncthreads();
   }
 
+  if (nsplit > 1u) {
+    float* pp = part + (((uint64_t)t * n_head + h) * nsplit + sp) * 132u;
+    if (lane == 0) {
+      pp[0] = m;
+      pp[1] = d;
+    }
+    *reinterpret_cast<float4*>(pp + 4u + lane * 4u) = acc;
+    return;
+  }
   const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
   acc.x *= inv_d;
   acc.y *= inv_d;
@@ -985,6 +1275,14 @@ __global__ void __launch_bounds__(32 * kScoreWarps)
   float* s_out = scores + (uint64_t)t * n_cand;
   int32_t* k_out = cand_keys ? (cand_keys + (uint64_t)t * n_cand) : nullptr;
 
+  // This lane's 4 dims of every routing head stay in registers for the whole loop.
+  float4 qreg[12];
+#pragma unroll
+  for (uint32_t h = 0; h < 12u; ++h) {
+    qreg[h] = (h < n_route) ? *reinterpret_cast<const float4*>(&s_q[h][lane * 4u])
+                            : float4{0.0f, 0.0f, 0.0f, 0.0f};
+  }
+
   for (uint32_t c = c_start + warp; c < c_end; c += kScoreWarps) {
     int32_t key_pos;
     if (use_pool) {
@@ -1006,13 +1304,16 @@ __global__ void __launch_bounds__(32 * kScoreWarps)
 
     const float4 kv =
         LoadHalf4(k_cache + (uint64_t)key_pos * kv_stride + lane * 4u);
-    float sum = 0.0f;
-    for (uint32_t h = 0; h < n_route; ++h) {
-      const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][lane * 4u]);
-      float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
-      dot = WarpSum(dot);
-      sum += fmaxf(dot, 0.0f);
+    // 12 independent dots (heads >= n_route have zero q rows and add nothing): the
+    // warp reductions do not depend on each other, so they overlap.
+    float dv[12];
+#pragma unroll
+    for (uint32_t h = 0; h < 12u; ++h) {
+      dv[h] = qreg[h].x * kv.x + qreg[h].y * kv.y + qreg[h].z * kv.z + qreg[h].w * kv.w;
     }
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t h = 0; h < 12u; ++h) sum += fmaxf(WarpSum(dv[h]), 0.0f);
     if (lane == 0) s_out[c] = sum * scale;
   }
 }
@@ -1190,7 +1491,8 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
                        const int32_t* __restrict__ attend_keys,
                        uint32_t n_attend, const int32_t* __restrict__ pos,
                        float scale, float* __restrict__ out, uint32_t n_head,
-                       uint32_t n_kv_head, int dense_mode) {
+                       uint32_t n_kv_head, int dense_mode,
+                       float* __restrict__ part, uint32_t nsplit) {
   __shared__ __attribute__((aligned(16))) _Float16 s_k[kGqaTileK][128];
   __shared__ __attribute__((aligned(16))) _Float16 s_v[kGqaTileK][128];
   __shared__ int32_t s_key[kGqaTileK];
@@ -1206,6 +1508,14 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
       dense_mode ? (static_cast<uint32_t>(pos[t]) + 1u) : n_attend;
   const int32_t* arow =
       dense_mode ? nullptr : (attend_keys + (uint64_t)t * n_attend);
+  uint32_t lo = 0u, hi = total;
+  const uint32_t sp = blockIdx.z;
+  if (nsplit > 1u) {  // split-KV decode: this block takes one slice of the keys
+    const uint32_t chunk =
+        (((total + nsplit - 1u) / nsplit + kGqaTileK - 1u) / kGqaTileK) * kGqaTileK;
+    lo = sp * chunk;
+    hi = (lo < total) ? min(total, lo + chunk) : lo;
+  }
 
   const float4 qv = *reinterpret_cast<const float4*>(
       q + ((uint64_t)t * n_head + h) * 128u + lane * 4u);
@@ -1218,8 +1528,8 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
   const uint64_t kv_stride = (uint64_t)n_kv_head * 128u;
   const uint64_t kvh_off = (uint64_t)kvh * 128u;
 
-  for (uint32_t base = 0; base < total; base += kGqaTileK) {
-    const uint32_t rows = min(kGqaTileK, total - base);
+  for (uint32_t base = lo; base < hi; base += kGqaTileK) {
+    const uint32_t rows = min(kGqaTileK, hi - base);
     if (tid < kGqaTileK) {
       if (tid < rows) {
         s_key[tid] =
@@ -1244,25 +1554,19 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
     }
     __syncthreads();
 
-    for (uint32_t r = 0; r < rows; ++r) {
-      if (s_key[r] < 0) continue;
-      const float4 kv = LoadHalf4(&s_k[r][lane * 4u]);
-      const float4 vv = LoadHalf4(&s_v[r][lane * 4u]);
-      float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
-      dot = WarpSum(dot) * scale;
-      const float m_new = fmaxf(m, dot);
-      const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
-      const float pv = expf(dot - m_new);
-      d = d * alpha + pv;
-      m = m_new;
-      acc.x = fmaf(acc.x, alpha, pv * vv.x);
-      acc.y = fmaf(acc.y, alpha, pv * vv.y);
-      acc.z = fmaf(acc.z, alpha, pv * vv.z);
-      acc.w = fmaf(acc.w, alpha, pv * vv.w);
-    }
+    AttnRows<true>(s_k, s_v, s_key, rows, lane, qv, scale, m, d, acc);
     __syncthreads();
   }
 
+  if (nsplit > 1u) {
+    float* pp = part + (((uint64_t)t * n_head + h) * nsplit + sp) * 132u;
+    if (lane == 0) {
+      pp[0] = m;
+      pp[1] = d;
+    }
+    *reinterpret_cast<float4*>(pp + 4u + lane * 4u) = acc;
+    return;
+  }
   const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
   acc.x *= inv_d;
   acc.y *= inv_d;
@@ -1270,6 +1574,545 @@ __global__ void __launch_bounds__(32 * kGqaRatio)
   acc.w *= inv_d;
   *reinterpret_cast<float4*>(out + ((uint64_t)t * n_head + h) * 128u +
                              lane * 4u) = acc;
+}
+
+// ------------------------------------------- SWA prefill attention on WMMA (gfx11)
+//
+// One block = one KV head x 16 consecutive tokens; wave w = Q head kvh*12 + w. The 16
+// tokens of a head are the 16 columns of the WMMA operands, so the K / V tiles in LDS are
+// shared by 16 tokens x 12 heads. S^T = K . Q^T (A = K rows, B = Q columns), then the
+// online softmax runs per column in registers, O^T += V^T . P^T (A = V^T from a transposed
+// LDS tile, B = P). Operand layout as in kolibri_f16_mm.hip.cpp: lane (row|col) = lane % 16,
+// 16 halves per lane = its own 8 K values (offset 8 * (lane / 16)) followed by the other
+// half-wave's 8 (permlanex16); accumulator element e of a lane is row 2e + lane / 16.
+// Q and P are rounded to binary16 (accumulation in FP32), as in any FP16 flash attention.
+typedef _Float16 SwaHalf16 __attribute__((ext_vector_type(16)));
+typedef _Float16 SwaHalf8 __attribute__((ext_vector_type(8)));
+typedef float SwaFloat8 __attribute__((ext_vector_type(8)));
+typedef uint32_t SwaU32x4 __attribute__((ext_vector_type(4)));
+
+constexpr uint32_t kSwaTok = 16;      // tokens per block (WMMA columns)
+constexpr uint32_t kSwaStage = 32;    // keys per LDS stage
+constexpr uint32_t kSwaKPitch = 136;  // halves per K row in LDS (128 + 8)
+constexpr uint32_t kSwaVPitch = 40;   // halves per V^T row in LDS (32 + 8)
+
+__device__ __forceinline__ uint32_t SwaOtherHalf(uint32_t v) {
+  return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, true, true);
+}
+
+__device__ __forceinline__ SwaHalf16 SwaFrag(const SwaU32x4& own) {
+  uint32_t w[8] = {own[0], own[1], own[2], own[3], 0u, 0u, 0u, 0u};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) w[4 + i] = SwaOtherHalf(w[i]);
+  return __builtin_bit_cast(SwaHalf16, w);
+}
+
+__device__ __forceinline__ SwaU32x4 SwaPack8(float4 a, float4 b) {
+  const SwaHalf8 h = {(_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
+                      (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w};
+  return __builtin_bit_cast(SwaU32x4, h);
+}
+
+__global__ void __launch_bounds__(384)
+    SwaWmmaKernel(const float* __restrict__ q,
+                  const _Float16* __restrict__ k_cache,
+                  const _Float16* __restrict__ v_cache,
+                  const float* __restrict__ k_cur,
+                  const float* __restrict__ v_cur, uint32_t pos_start,
+                  uint32_t ring, const int32_t* __restrict__ pos, float scale,
+                  float* __restrict__ out, _Float16* __restrict__ out_h, uint32_t n, uint32_t n_head,
+                  uint32_t n_kv_head, uint32_t window) {
+  __shared__ __attribute__((aligned(16))) _Float16 s_k[kSwaStage * kSwaKPitch];
+  __shared__ __attribute__((aligned(16))) _Float16 s_vt[128 * kSwaVPitch];
+
+  const uint32_t kvh = blockIdx.x;
+  const uint32_t t0 = blockIdx.y * kSwaTok;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5u;
+  const uint32_t h = lane >> 4u;
+  const uint32_t col = lane & 15u;
+  const uint32_t head = kvh * 12u + wave;
+  const uint32_t tcol = t0 + col;
+  const bool tok_ok = tcol < n;
+  const int32_t p_c = tok_ok ? pos[tcol] : -1;
+  const int32_t p_first = pos[t0];
+  const int32_t p_last = pos[min(t0 + kSwaTok - 1u, n - 1u)];
+  int32_t lo = p_first + 1 - static_cast<int32_t>(window);
+  if (lo < 0) lo = 0;
+  const int32_t hi = p_last;  // inclusive
+
+  // Q^T operand (B), 8 k-steps of 16 dims, rounded to binary16.
+  SwaHalf16 qf[8];
+  {
+    const float* qrow = q + ((uint64_t)(tok_ok ? tcol : 0u) * n_head + head) * 128u;
+#pragma unroll
+    for (uint32_t s = 0; s < 8u; ++s) {
+      const float4 a = *reinterpret_cast<const float4*>(qrow + 16u * s + 8u * h);
+      const float4 b = *reinterpret_cast<const float4*>(qrow + 16u * s + 8u * h + 4u);
+      qf[s] = SwaFrag(SwaPack8(a, b));
+    }
+  }
+
+  float m = -INFINITY, l = 0.0f;
+  SwaFloat8 o[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t) o[t] = SwaFloat8{};
+
+  for (int32_t kb = lo; kb <= hi; kb += static_cast<int32_t>(kSwaStage)) {
+    __syncthreads();
+    for (uint32_t idx = tid; idx < kSwaStage * 16u; idx += 384u) {
+      const uint32_t j = idx >> 4u;
+      const uint32_t c = idx & 15u;
+      const int32_t kp = kb + static_cast<int32_t>(j);
+      SwaU32x4 kk = SwaU32x4{0u, 0u, 0u, 0u};
+      SwaU32x4 vv = SwaU32x4{0u, 0u, 0u, 0u};
+      if (kp <= hi) {
+        if (k_cur != nullptr && kp >= static_cast<int32_t>(pos_start)) {
+          const uint64_t off =
+              ((uint64_t)(kp - pos_start) * n_kv_head + kvh) * 128u + c * 8u;
+          kk = SwaPack8(*reinterpret_cast<const float4*>(k_cur + off),
+                        *reinterpret_cast<const float4*>(k_cur + off + 4u));
+          vv = SwaPack8(*reinterpret_cast<const float4*>(v_cur + off),
+                        *reinterpret_cast<const float4*>(v_cur + off + 4u));
+        } else {
+          const uint64_t off =
+              ((uint64_t)(static_cast<uint32_t>(kp) % ring) * n_kv_head + kvh) * 128u + c * 8u;
+          kk = *reinterpret_cast<const SwaU32x4*>(k_cache + off);
+          vv = *reinterpret_cast<const SwaU32x4*>(v_cache + off);
+        }
+      }
+      *reinterpret_cast<SwaU32x4*>(&s_k[j * kSwaKPitch + c * 8u]) = kk;
+      const SwaHalf8 vh = __builtin_bit_cast(SwaHalf8, vv);
+      // keys of a group of 16 sit parity-major: slot = (key & 1) * 8 + (key >> 1)
+      const uint32_t slot = 16u * (j >> 4u) + (j & 1u) * 8u + ((j & 15u) >> 1u);
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; ++i) s_vt[(c * 8u + i) * kSwaVPitch + slot] = vh[i];
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (uint32_t gl = 0; gl < 2u; ++gl) {
+      SwaFloat8 sacc = SwaFloat8{};
+#pragma unroll
+      for (uint32_t s = 0; s < 8u; ++s) {
+        const SwaU32x4 own = *reinterpret_cast<const SwaU32x4*>(
+            &s_k[(16u * gl + col) * kSwaKPitch + 16u * s + 8u * h]);
+        sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(SwaFrag(own), qf[s], sacc);
+      }
+      float sv[8];
+      float mx = -INFINITY;
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) {
+        const int32_t key = kb + static_cast<int32_t>(16u * gl + 2u * e + h);
+        const bool valid = tok_ok && key <= p_c &&
+                           key >= p_c + 1 - static_cast<int32_t>(window);
+        sv[e] = valid ? sacc[e] * scale : -INFINITY;
+        mx = fmaxf(mx, sv[e]);
+      }
+      mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+      const float m_new = fmaxf(m, mx);
+      float alpha = 1.0f;
+      float p[8];
+      if (m_new == -INFINITY) {
+#pragma unroll
+        for (uint32_t e = 0; e < 8u; ++e) p[e] = 0.0f;
+      } else {
+        alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+#pragma unroll
+        for (uint32_t e = 0; e < 8u; ++e) p[e] = (sv[e] == -INFINITY) ? 0.0f : expf(sv[e] - m_new);
+      }
+      float ps = 0.0f;
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) ps += p[e];
+      l = l * alpha + ps;
+      m = m_new;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) o[t] *= alpha;
+      const SwaU32x4 pown = SwaPack8(float4{p[0], p[1], p[2], p[3]}, float4{p[4], p[5], p[6], p[7]});
+      const SwaHalf16 pf = SwaFrag(pown);
+#pragma unroll
+      for (uint32_t t = 0; t < 8u; ++t) {
+        const SwaU32x4 own = *reinterpret_cast<const SwaU32x4*>(
+            &s_vt[(16u * t + col) * kSwaVPitch + 16u * gl + 8u * h]);
+        o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(SwaFrag(own), pf, o[t]);
+      }
+    }
+  }
+
+  const float ltot = l + __shfl_xor(l, 16, 32);
+  const float inv = (ltot > 0.0f) ? (1.0f / ltot) : 0.0f;
+  if (tok_ok) {
+    const uint64_t at = ((uint64_t)tcol * n_head + head) * 128u;
+#pragma unroll
+    for (uint32_t t = 0; t < 8u; ++t) {
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) {
+        const float val = o[t][e] * inv;
+        if (out_h != nullptr) out_h[at + 16u * t + 2u * e + h] = static_cast<_Float16>(val);
+        else out[at + 16u * t + 2u * e + h] = val;
+      }
+    }
+  }
+}
+
+// ---------------------------------- fine key scoring on WMMA, 16 tokens per block (prefill)
+//
+// Same scores as ScoreKeys128Kernel, computed per tile of 16 tokens (one wave per token)
+// against 16-key blocks of K that are loaded once for the whole tile: S = Q_route . K^T
+// with A = the token's 12 NVFP4-rounded routing heads (rows 12..15 zero), B = the K block
+// (columns = its 16 keys); score = sum over heads of relu(S) = lane-local sum over the 8
+// accumulator rows plus the other half-wave. Candidate layout is unchanged: with a pool the
+// candidate of key block b is slot(b) * 16 + offset where slot is the block's position in
+// the token's pool row (slotmap, built once per indexer layer); without a pool c = key.
+// pool_blocks / slotmap / scores / cand_keys are relative to the first token of the launch.
+
+__global__ void SlotMapKernel(const int32_t* __restrict__ pool,
+                              uint16_t* __restrict__ slotmap, uint32_t n_pool_blocks,
+                              uint32_t stride) {
+  const uint32_t t = blockIdx.x;
+  for (uint32_t s = threadIdx.x; s < n_pool_blocks; s += blockDim.x) {
+    const int32_t blk = pool[(uint64_t)t * n_pool_blocks + s];
+    if (blk >= 0) slotmap[(uint64_t)t * stride + blk] = static_cast<uint16_t>(s);
+  }
+}
+
+__global__ void __launch_bounds__(512)
+    ScoreKeysWmmaKernel(const float* __restrict__ q, uint32_t n_head,
+                        const _Float16* __restrict__ k_cache,
+                        const int32_t* __restrict__ pool_blocks,
+                        const uint16_t* __restrict__ slotmap,
+                        const int32_t* __restrict__ pos,
+                        float* __restrict__ scores,
+                        int32_t* __restrict__ cand_keys, uint32_t n,
+                        uint32_t n_cand, uint32_t n_kv_head, uint32_t n_route,
+                        uint32_t n_sink, uint32_t n_recent, int use_pool,
+                        uint32_t n_blk, uint32_t n_pool_blocks,
+                        uint32_t slot_stride, float scale) {
+  extern __shared__ uint32_t s_mask[];  // use_pool: bits [16 * (blk & 1) + j] of word blk >> 1
+  __shared__ __attribute__((aligned(16))) _Float16 s_k[16 * kSwaKPitch];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5u;
+  const uint32_t h = lane >> 4u;
+  const uint32_t col = lane & 15u;
+  const uint32_t t0 = blockIdx.x * 16u;
+  const uint32_t token = t0 + wave;
+  const bool tok_ok = token < n;
+  const uint32_t n_words = (n_blk + 1u) >> 1u;
+
+  if (use_pool) {
+    for (uint32_t i = tid; i < n_words; i += 512u) s_mask[i] = 0u;
+    __syncthreads();
+    for (uint32_t idx = tid; idx < 16u * n_pool_blocks; idx += 512u) {
+      const uint32_t j = idx / n_pool_blocks;
+      const uint32_t sl = idx - j * n_pool_blocks;
+      const uint32_t tk = t0 + j;
+      if (tk >= n) continue;
+      const int32_t blk = pool_blocks[(uint64_t)tk * n_pool_blocks + sl];
+      if (blk >= 0 && static_cast<uint32_t>(blk) < n_blk) {
+        atomicOr(&s_mask[static_cast<uint32_t>(blk) >> 1u],
+                 1u << (16u * (static_cast<uint32_t>(blk) & 1u) + j));
+      } else {  // unused pool slot: its 16 candidates never qualify
+        for (uint32_t c16 = 0; c16 < 16u; ++c16) {
+          scores[(uint64_t)tk * n_cand + sl * 16u + c16] = -INFINITY;
+          cand_keys[(uint64_t)tk * n_cand + sl * 16u + c16] = -1;
+        }
+      }
+    }
+  }
+
+  // This wave's token: routing heads as WMMA rows (A), NVFP4 group-16 rounded.
+  SwaHalf16 qa[8];
+  {
+    const float* qrow = q + ((uint64_t)(tok_ok ? token : 0u) * n_head + (col < n_route ? col : 0u)) * 128u;
+#pragma unroll
+    for (uint32_t s = 0; s < 8u; ++s) {
+      float4 a = *reinterpret_cast<const float4*>(qrow + 16u * s + 8u * h);
+      float4 b = *reinterpret_cast<const float4*>(qrow + 16u * s + 8u * h + 4u);
+      if (col >= n_route) {
+        a = float4{0.0f, 0.0f, 0.0f, 0.0f};
+        b = float4{0.0f, 0.0f, 0.0f, 0.0f};
+      }
+      float amax = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
+                         fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+      amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+      const float sc = RoundE4M3(fmaxf(__fdiv_rn(amax, 6.0f), 0.001953125f));
+      a.x = RoundE2M1(__fdiv_rn(a.x, sc)) * sc;
+      a.y = RoundE2M1(__fdiv_rn(a.y, sc)) * sc;
+      a.z = RoundE2M1(__fdiv_rn(a.z, sc)) * sc;
+      a.w = RoundE2M1(__fdiv_rn(a.w, sc)) * sc;
+      b.x = RoundE2M1(__fdiv_rn(b.x, sc)) * sc;
+      b.y = RoundE2M1(__fdiv_rn(b.y, sc)) * sc;
+      b.z = RoundE2M1(__fdiv_rn(b.z, sc)) * sc;
+      b.w = RoundE2M1(__fdiv_rn(b.w, sc)) * sc;
+      qa[s] = SwaFrag(SwaPack8(a, b));
+    }
+  }
+  __syncthreads();
+
+  const int32_t pt = tok_ok ? pos[token] : -1;
+  const int32_t p_last = pos[min(t0 + 15u, n - 1u)];
+  const uint32_t b_end = min(n_blk, static_cast<uint32_t>(p_last / 16) + 1u);
+  const uint64_t kv_stride = (uint64_t)n_kv_head * 128u;
+  float* s_out = scores + (uint64_t)token * n_cand;
+  int32_t* k_out = cand_keys + (uint64_t)token * n_cand;
+
+  for (uint32_t b = 0; b < b_end; ++b) {
+    const uint32_t mword = use_pool ? ((s_mask[b >> 1u] >> (16u * (b & 1u))) & 0xFFFFu) : 0xFFFFu;
+    if (mword == 0u) continue;  // block-uniform
+    __syncthreads();
+    if (tid < 256u) {
+      const uint32_t r = tid >> 4u;
+      const uint32_t c = tid & 15u;
+      *reinterpret_cast<SwaU32x4*>(&s_k[r * kSwaKPitch + c * 8u]) =
+          *reinterpret_cast<const SwaU32x4*>(k_cache + (uint64_t)(b * 16u + r) * kv_stride + c * 8u);
+    }
+    __syncthreads();
+    if (tok_ok && ((mword >> wave) & 1u) != 0u) {
+      SwaFloat8 acc = SwaFloat8{};
+#pragma unroll
+      for (uint32_t s = 0; s < 8u; ++s) {
+        const SwaU32x4 own = *reinterpret_cast<const SwaU32x4*>(
+            &s_k[col * kSwaKPitch + 16u * s + 8u * h]);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[s], SwaFrag(own), acc);
+      }
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) sum += fmaxf(acc[e], 0.0f);
+      sum += __shfl_xor(sum, 16, 32);
+      const int32_t key_pos = static_cast<int32_t>(b * 16u + col);
+      const float sc_out = (key_pos < static_cast<int32_t>(n_sink) ||
+                            key_pos > pt - static_cast<int32_t>(n_recent))
+                               ? -INFINITY
+                               : sum * scale;
+      if (lane < 16u) {
+        const uint32_t slot = use_pool ? slotmap[(uint64_t)token * slot_stride + b] : b;
+        const uint32_t c = slot * 16u + col;
+        if (c < n_cand) {
+          s_out[c] = sc_out;
+          k_out[c] = key_pos;
+        }
+      }
+    }
+  }
+
+  if (!use_pool && tok_ok) {  // candidates beyond the tile's last block never qualify
+    for (uint32_t c = b_end * 16u + lane; c < n_cand; c += 32u) {
+      s_out[c] = -INFINITY;
+      k_out[c] = static_cast<int32_t>(c);
+    }
+  }
+}
+
+// ------------------------------------- sparse / dense GQA attention on WMMA (prefill, per token)
+//
+// One block = one KV head x one token, 4 waves. The 12 Q heads of the KV group are the WMMA
+// columns (B), 16 gathered keys at a time are the rows (A): S = K . Q^T (8 k-steps of 16 dims),
+// online softmax per column in registers, O^T += V^T . P^T with V^T transposed into a wave-private
+// LDS tile. Wave w takes key groups w, w + 4, ...; the four partial (m, l, O) are merged through
+// LDS. Layout conventions as in SwaWmmaKernel. attend_keys < 0 are holes; dense_mode attends to
+// keys 0..pos[t].
+constexpr uint32_t kSpWaves = 4;
+constexpr uint32_t kSpVPitch = 24;  // halves per V^T row (16 key slots + 8)
+
+__global__ void __launch_bounds__(32 * kSpWaves)
+    SparseWmmaKernel(const float* __restrict__ q,
+                     const _Float16* __restrict__ k_cache,
+                     const _Float16* __restrict__ v_cache,
+                     const int32_t* __restrict__ attend_keys, uint32_t n_attend,
+                     const int32_t* __restrict__ pos, float scale,
+                     float* __restrict__ out, _Float16* __restrict__ out_h, uint32_t n_head,
+                     uint32_t n_kv_head, int dense_mode) {
+  // the V^T tiles (main loop) and the per-wave partial outputs (merge) are never live together: one buffer
+  constexpr uint32_t kVtBytes = kSpWaves * 128u * kSpVPitch * 2u;
+  constexpr uint32_t kOutBytes = kSpWaves * 12u * 128u * 4u;
+  static_assert(kOutBytes <= kVtBytes, "merge buffer must fit into the V^T buffer");
+  __shared__ __attribute__((aligned(16))) unsigned char s_raw[kVtBytes];
+  auto* s_vt = reinterpret_cast<_Float16(*)[128 * kSpVPitch]>(s_raw);
+  __shared__ float s_m[kSpWaves][16];
+  auto* s_o = reinterpret_cast<float(*)[12][128]>(s_raw);  // per-wave partials, summed in a fixed order (reproducible)
+  __shared__ float s_l[kSpWaves][2][16];
+
+  const uint32_t kvh = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5u;
+  const uint32_t h = lane >> 4u;
+  const uint32_t col = lane & 15u;  // head within the group (columns >= 12 are padding)
+  const uint32_t total = dense_mode ? static_cast<uint32_t>(pos[t]) + 1u : n_attend;
+  const int32_t* arow = dense_mode ? nullptr : attend_keys + (uint64_t)t * n_attend;
+  const uint64_t kv_stride = (uint64_t)n_kv_head * 128u;
+  const uint64_t kvh_off = (uint64_t)kvh * 128u;
+
+  // Q^T operand: head col of this KV group, binary16
+  SwaHalf16 qf[8];
+  {
+    const uint32_t head = kvh * 12u + (col < 12u ? col : 0u);
+    const float* qrow = q + ((uint64_t)t * n_head + head) * 128u;
+#pragma unroll
+    for (uint32_t s = 0; s < 8u; ++s) {
+      float4 a = *reinterpret_cast<const float4*>(qrow + 16u * s + 8u * h);
+      float4 b = *reinterpret_cast<const float4*>(qrow + 16u * s + 8u * h + 4u);
+      if (col >= 12u) {
+        a = float4{0.0f, 0.0f, 0.0f, 0.0f};
+        b = float4{0.0f, 0.0f, 0.0f, 0.0f};
+      }
+      qf[s] = SwaFrag(SwaPack8(a, b));
+    }
+  }
+
+  float m = -INFINITY, l = 0.0f;
+  SwaFloat8 o[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) o[i] = SwaFloat8{};
+  _Float16* vt = s_vt[wave];
+
+  auto key_of = [&](uint32_t gg) -> int32_t {  // key of row (lane % 16) of group gg, -1 beyond the list
+    const uint32_t idx = gg * 16u + col;
+    return idx < total ? (dense_mode ? static_cast<int32_t>(idx) : arow[idx]) : -1;
+  };
+  int32_t kk_next = key_of(wave);
+  for (uint32_t g = wave; g * 16u < total; g += kSpWaves) {
+    const int32_t kk = kk_next;
+    kk_next = key_of(g + kSpWaves);  // issued now, used by the next iteration
+    const bool valid = kk >= 0;
+    const uint32_t valid_bits = static_cast<uint32_t>(__ballot(valid && lane < 16u));
+    const uint64_t k_row = (uint64_t)(valid ? kk : 0) * kv_stride + kvh_off;
+
+    SwaFloat8 sacc = SwaFloat8{};
+#pragma unroll
+    for (uint32_t s2 = 0; s2 < 8u; ++s2) {
+      const SwaU32x4 own =
+          *reinterpret_cast<const SwaU32x4*>(k_cache + k_row + 16u * s2 + 8u * h);
+      sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(SwaFrag(own), qf[s2], sacc);
+    }
+
+    // V rows -> V^T tile. Half-wave h takes the keys of parity h (key 2e + h, e = 0..7) of the group, lane
+    // (col) takes 8 dims of each: the transposition happens in registers and every dim is written as one
+    // 16-byte store (its 8 keys are adjacent slots 8h..8h+7 of the parity-major layout).
+    {
+      SwaU32x4 vrow[8];
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) {
+        const int32_t kr = __shfl(kk, static_cast<int>(2u * e + h), 16);  // key 2e + h of the group
+        vrow[e] = SwaU32x4{0u, 0u, 0u, 0u};
+        if (kr >= 0)
+          vrow[e] = *reinterpret_cast<const SwaU32x4*>(v_cache + (uint64_t)kr * kv_stride + kvh_off + col * 8u);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < 8u; ++i) {
+        SwaU32x4 w;
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+          const uint32_t a0 = vrow[2u * j][i >> 1u], a1 = vrow[2u * j + 1u][i >> 1u];
+          const uint32_t lo = (i & 1u) ? (a0 >> 16u) : (a0 & 0xFFFFu);
+          const uint32_t hi = (i & 1u) ? (a1 >> 16u) : (a1 & 0xFFFFu);
+          w[j] = lo | (hi << 16u);
+        }
+        *reinterpret_cast<SwaU32x4*>(&vt[(col * 8u + i) * kSpVPitch + 8u * h]) = w;
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+    float sv[8];
+    float mx = -INFINITY;
+#pragma unroll
+    for (uint32_t e = 0; e < 8u; ++e) {
+      const uint32_t row = 2u * e + h;
+      sv[e] = ((valid_bits >> row) & 1u) ? sacc[e] * scale : -INFINITY;
+      mx = fmaxf(mx, sv[e]);
+    }
+    mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+    const float m_new = fmaxf(m, mx);
+    float alpha = 1.0f;
+    float p[8];
+    if (m_new == -INFINITY) {
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) p[e] = 0.0f;
+    } else {
+      alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) p[e] = (sv[e] == -INFINITY) ? 0.0f : expf(sv[e] - m_new);
+    }
+    float ps = 0.0f;
+#pragma unroll
+    for (uint32_t e = 0; e < 8u; ++e) ps += p[e];
+    l = l * alpha + ps;
+    m = m_new;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] *= alpha;
+    const SwaHalf16 pf = SwaFrag(SwaPack8(float4{p[0], p[1], p[2], p[3]}, float4{p[4], p[5], p[6], p[7]}));
+#pragma unroll
+    for (uint32_t d = 0; d < 8u; ++d) {
+      const SwaU32x4 own = *reinterpret_cast<const SwaU32x4*>(&vt[(16u * d + col) * kSpVPitch + 8u * h]);
+      o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(SwaFrag(own), pf, o[d]);
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+  }
+
+  // merge the four waves: global max per head, then the scaled partials of every wave are written
+  // to LDS and summed in the fixed order wave 0..3 (no atomics: the result is reproducible)
+  if (lane < 16u) s_m[wave][lane] = m;
+  __syncthreads();
+  float big = -INFINITY;
+#pragma unroll
+  for (uint32_t w2 = 0; w2 < kSpWaves; ++w2) big = fmaxf(big, s_m[w2][col]);
+  const float f = (m == -INFINITY || big == -INFINITY) ? 0.0f : expf(m - big);
+  if (col < 12u) {
+#pragma unroll
+    for (uint32_t d = 0; d < 8u; ++d) {
+#pragma unroll
+      for (uint32_t e = 0; e < 8u; ++e) s_o[wave][col][16u * d + 2u * e + h] = o[d][e] * f;
+    }
+  }
+  s_l[wave][h][col] = l * f;
+  __syncthreads();
+  for (uint32_t i = tid; i < 12u * 128u; i += 32u * kSpWaves) {
+    const uint32_t hd = i >> 7u;
+    float acc_o = 0.0f, ls = 0.0f;
+#pragma unroll
+    for (uint32_t w2 = 0; w2 < kSpWaves; ++w2) {
+      acc_o += s_o[w2][hd][i & 127u];
+      ls += s_l[w2][0][hd] + s_l[w2][1][hd];
+    }
+    const float val = ls > 0.0f ? acc_o / ls : 0.0f;
+    const uint64_t at = ((uint64_t)t * n_head + kvh * 12u + hd) * 128u + (i & 127u);
+    if (out_h != nullptr) out_h[at] = static_cast<_Float16>(val);
+    else out[at] = val;
+  }
+}
+
+// Merge the split-KV partial softmaxes: part[t][h][split] = {m, d, pad, pad, acc[128]}.
+__global__ void __launch_bounds__(128)
+    AttnCombineKernel(const float* __restrict__ part, float* __restrict__ out,
+                      uint32_t n_head, uint32_t nsplit) {
+  const uint32_t h = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  const uint32_t i = threadIdx.x;
+  const float* base = part + ((uint64_t)t * n_head + h) * nsplit * 132u;
+  float M = -INFINITY;
+  for (uint32_t s = 0; s < nsplit; ++s) M = fmaxf(M, base[s * 132u]);
+  float L = 0.0f, a = 0.0f;
+  for (uint32_t s = 0; s < nsplit; ++s) {
+    const float ms = base[s * 132u];
+    if (ms == -INFINITY) continue;
+    const float w = expf(ms - M);
+    L += base[s * 132u + 1u] * w;
+    a += base[s * 132u + 4u + i] * w;
+  }
+  out[((uint64_t)t * n_head + h) * 128u + i] = (L > 0.0f) ? a / L : 0.0f;
+}
+
+uint32_t PickSplit(uint32_t n, uint32_t n_kv_head, uint32_t len,
+                   const float* part) {
+  if (part == nullptr || n == 0 || n > 16u || n_kv_head == 0) return 1u;
+  const uint32_t want = 192u / (n_kv_head * n);
+  const uint32_t by_len = len / 64u;
+  const uint32_t s = min(min(want, by_len), 32u);
+  return s < 2u ? 1u : s;
 }
 
 }  // namespace
@@ -1339,6 +2182,34 @@ int kolibri_rms_norm_add(const float* x, const float* weight, const float* res,
   if (rows == 0) return 0;
   hipLaunchKernelGGL(RmsNormAddKernel, dim3(rows), dim3(kBlock), 0, stream, x,
                      weight, res, out, dim, eps);
+  return Status();
+}
+
+int kolibri_norm_add_norm(const float* x, const float* slots, uint32_t k_slots,
+                          const float* post_w, float* hidden, const float* next_w,
+                          float* norm_out, uint32_t rows, uint32_t dim, float eps,
+                          hipStream_t stream) {
+  if (rows == 0) return 0;
+  if (dim == 0 || dim > 16u * kBlock || (next_w != nullptr && norm_out == nullptr)) return 1;
+  hipLaunchKernelGGL(NormAddNormKernel, dim3(rows), dim3(kBlock), 0, stream, x, slots,
+                     static_cast<const _Float16*>(nullptr), k_slots, post_w, hidden, next_w, norm_out,
+                     static_cast<_Float16*>(nullptr), dim, eps);
+  return Status();
+}
+
+int kolibri_norm_add_norm_h(const float* x, const uint16_t* slots_h, uint32_t k_slots,
+                            const float* post_w, float* hidden, const float* next_w,
+                            float* norm_out, uint16_t* norm_out_h, uint32_t rows, uint32_t dim,
+                            float eps, hipStream_t stream) {
+  if (rows == 0) return 0;
+  if (dim == 0 || dim > 16u * kBlock || next_w == nullptr || norm_out == nullptr ||
+      norm_out_h == nullptr) {
+    return 1;
+  }
+  hipLaunchKernelGGL(NormAddNormKernel, dim3(rows), dim3(kBlock), 0, stream, x,
+                     static_cast<const float*>(nullptr),
+                     reinterpret_cast<const _Float16*>(slots_h), k_slots, post_w, hidden, next_w,
+                     norm_out, reinterpret_cast<_Float16*>(norm_out_h), dim, eps);
   return Status();
 }
 
@@ -1412,6 +2283,11 @@ int kolibri_cast_f32_to_f16(const float* src, uint16_t* dst, uint64_t count,
 int kolibri_sgemm_nt(const float* a, const float* b, float* c, uint32_t n,
                      uint32_t m, uint32_t k, hipStream_t stream) {
   if (n == 0 || m == 0 || k == 0) return 0;
+  if (n >= 32u) {
+    hipLaunchKernelGGL(Sgemm64Kernel, dim3((m + 63u) / 64u, (n + 127u) / 128u), dim3(256), 0,
+                       stream, a, b, c, n, m, k);
+    return Status();
+  }
   dim3 grid((m + 15u) / 16u, (n + 15u) / 16u);
   dim3 block(16, 16);
   hipLaunchKernelGGL(SgemmNtKernel, grid, block, 0, stream, a, b, c, n, m, k);
@@ -1422,26 +2298,27 @@ int kolibri_gemv_float(int type, const void* w, const float* x, float* y,
                        uint32_t m, uint32_t k, uint32_t n, hipStream_t stream) {
   if (n == 0 || m == 0) return 0;
   if (n > kMaxTok) return 1;
-  if (type == KOLIBRI_TYPE_F32 && (k & 3u) == 0 && n <= 4u) {
+  if (type == KOLIBRI_TYPE_F32 && (k & 3u) == 0 && n <= 16u) {
+    // vectorized rows; the column count is a template parameter (1, 4, 8 or 16 columns)
     const float* wf = static_cast<const float*>(w);
-    if (m <= 64u) {
-      if (n == 1u) {
-        hipLaunchKernelGGL((GemvF32Vec4Kernel<1, 1>), dim3(m), dim3(kBlock), 0,
-                           stream, wf, x, y, m, k, n);
-      } else {
-        hipLaunchKernelGGL((GemvF32Vec4Kernel<1, 4>), dim3(m), dim3(kBlock), 0,
-                           stream, wf, x, y, m, k, n);
-      }
+#ifndef KOLIBRI_F32_FEW_ROWS
+#define KOLIBRI_F32_FEW_ROWS 512u  // one row per block up to 512 rows: 384 blocks for the router instead of 96
+#endif
+    const bool few_rows = m <= KOLIBRI_F32_FEW_ROWS;
+    const uint32_t blocks = few_rows ? m : (m + 3u) / 4u;
+#define KOLIBRI_GEMV_F32_LAUNCH(ROWS, COLS)                                       \
+  hipLaunchKernelGGL((GemvF32Vec4Kernel<ROWS, COLS>), dim3(blocks), dim3(kBlock), \
+                     0, stream, wf, x, y, m, k, n)
+    if (n == 1u) {
+      if (few_rows) KOLIBRI_GEMV_F32_LAUNCH(1, 1); else KOLIBRI_GEMV_F32_LAUNCH(4, 1);
+    } else if (n <= 4u) {
+      if (few_rows) KOLIBRI_GEMV_F32_LAUNCH(1, 4); else KOLIBRI_GEMV_F32_LAUNCH(4, 4);
+    } else if (n <= 8u) {
+      if (few_rows) KOLIBRI_GEMV_F32_LAUNCH(1, 8); else KOLIBRI_GEMV_F32_LAUNCH(4, 8);
     } else {
-      const uint32_t blocks = (m + 3u) / 4u;
-      if (n == 1u) {
-        hipLaunchKernelGGL((GemvF32Vec4Kernel<4, 1>), dim3(blocks),
-                           dim3(kBlock), 0, stream, wf, x, y, m, k, n);
-      } else {
-        hipLaunchKernelGGL((GemvF32Vec4Kernel<4, 4>), dim3(blocks),
-                           dim3(kBlock), 0, stream, wf, x, y, m, k, n);
-      }
+      if (few_rows) KOLIBRI_GEMV_F32_LAUNCH(1, 16); else KOLIBRI_GEMV_F32_LAUNCH(4, 16);
     }
+#undef KOLIBRI_GEMV_F32_LAUNCH
     return Status();
   }
   constexpr uint32_t kR = 4;
@@ -1457,6 +2334,12 @@ int kolibri_route_sigmoid(const float* logits, const float* bias, int32_t* ids,
                           uint32_t top_k, int norm, hipStream_t stream) {
   if (n == 0) return 0;
   if (top_k == 0 || top_k > 64u || top_k > n_experts) return 1;
+  if (n_experts <= 512u) {
+    hipLaunchKernelGGL(RouteSigmoidWarpKernel, dim3((n + 3u) / 4u), dim3(128), 0,
+                       stream, logits, bias, ids, weights, n, n_experts, top_k,
+                       norm);
+    return Status();
+  }
   const size_t smem_bytes = static_cast<size_t>(n_experts) * sizeof(float);
   hipLaunchKernelGGL(RouteSigmoidKernel, dim3(n), dim3(128), smem_bytes, stream,
                      logits, bias, ids, weights, n_experts, top_k, norm);
@@ -1485,6 +2368,16 @@ int kolibri_rope_neox_qk(float* q, float* k, const float* table, uint32_t n,
   dim3 grid((total + kBlock - 1u) / kBlock, n);
   hipLaunchKernelGGL(RopeNeoxQKKernel, grid, dim3(kBlock), 0, stream, q, k,
                      table, n, q_heads, k_heads, head_dim);
+  return Status();
+}
+
+int kolibri_qk_norm_rope(float* q, float* k, const float* q_w, const float* k_w,
+                         const float* table, uint32_t n, uint32_t q_heads, uint32_t k_heads,
+                         uint32_t head_dim, float eps, hipStream_t stream) {
+  if (n == 0 || q_heads + k_heads == 0) return 0;
+  if (head_dim != 128u || (k_heads != 0 && k == nullptr)) return 1;
+  hipLaunchKernelGGL(QkNormRopeKernel, dim3(q_heads + k_heads, n), dim3(128), 0, stream, q, k,
+                     q_w, k_w, table, q_heads, k_heads, eps, head_dim);
   return Status();
 }
 
@@ -1553,6 +2446,74 @@ int kolibri_swa_ring_transfer(uint16_t* swa_k, uint16_t* swa_v,
   return Status();
 }
 
+int kolibri_swa_attention2(const float* q, const uint16_t* k_cache,
+                           const uint16_t* v_cache, const float* k_cur,
+                           const float* v_cur, uint32_t pos_start,
+                           uint32_t ring, const int32_t* pos, float scale,
+                           float* out, uint32_t n, uint32_t n_head,
+                           uint32_t n_kv_head, uint32_t head_dim,
+                           uint32_t window, float* part, hipStream_t stream) {
+  if (n == 0) return 0;
+  if (head_dim != 128u || n_kv_head == 0 || n_head % n_kv_head != 0) return 1;
+  const uint32_t ratio = n_head / n_kv_head;
+  if (ratio != 12u) return 1;
+  if (n > 16u && window >= 1u) {  // prefill chunk: WMMA tiles of 16 tokens x 12 heads
+    hipLaunchKernelGGL(SwaWmmaKernel, dim3(n_kv_head, (n + kSwaTok - 1u) / kSwaTok),
+                       dim3(384), 0, stream, q,
+                       reinterpret_cast<const _Float16*>(k_cache),
+                       reinterpret_cast<const _Float16*>(v_cache), k_cur, v_cur,
+                       pos_start, ring, pos, scale, out, static_cast<_Float16*>(nullptr), n,
+                       n_head, n_kv_head, window);
+    return Status();
+  }
+  const uint32_t nsplit = PickSplit(n, n_kv_head, window, part);
+  dim3 grid(n_kv_head, n, nsplit);
+  hipLaunchKernelGGL((SwaGqa128Kernel<12>), grid, dim3(32 * 12), 0, stream, q,
+                     reinterpret_cast<const _Float16*>(k_cache),
+                     reinterpret_cast<const _Float16*>(v_cache), k_cur, v_cur,
+                     pos_start, ring, pos, scale, out, n_head, n_kv_head,
+                     window, part, nsplit);
+  if (nsplit > 1u) {
+    hipLaunchKernelGGL(AttnCombineKernel, dim3(n_head, n), dim3(128), 0,
+                       stream, part, out, n_head, nsplit);
+  }
+  return Status();
+}
+
+int kolibri_swa_attention_h(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
+                            const float* k_cur, const float* v_cur, uint32_t pos_start,
+                            uint32_t ring, const int32_t* pos, float scale, uint16_t* out_h,
+                            uint32_t n, uint32_t n_head, uint32_t n_kv_head, uint32_t head_dim,
+                            uint32_t window, hipStream_t stream) {
+  if (n <= 16u || head_dim != 128u || n_kv_head == 0 || n_head % n_kv_head != 0 ||
+      n_head / n_kv_head != 12u || window < 1u) {
+    return 1;
+  }
+  hipLaunchKernelGGL(SwaWmmaKernel, dim3(n_kv_head, (n + kSwaTok - 1u) / kSwaTok), dim3(384), 0,
+                     stream, q, reinterpret_cast<const _Float16*>(k_cache),
+                     reinterpret_cast<const _Float16*>(v_cache), k_cur, v_cur, pos_start, ring,
+                     pos, scale, static_cast<float*>(nullptr), reinterpret_cast<_Float16*>(out_h), n,
+                     n_head, n_kv_head, window);
+  return Status();
+}
+
+int kolibri_sparse_gqa_attention_h(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
+                                   const int32_t* attend_keys, uint32_t n_attend, const int32_t* pos,
+                                   float scale, uint16_t* out_h, uint32_t n, uint32_t n_head,
+                                   uint32_t n_kv_head, uint32_t head_dim, int dense_mode,
+                                   hipStream_t stream) {
+  if (n <= 16u || head_dim != 128u || n_kv_head == 0 || n_head % n_kv_head != 0 ||
+      n_head / n_kv_head != 12u) {
+    return 1;
+  }
+  hipLaunchKernelGGL(SparseWmmaKernel, dim3(n_kv_head, n), dim3(32 * kSpWaves), 0, stream, q,
+                     reinterpret_cast<const _Float16*>(k_cache),
+                     reinterpret_cast<const _Float16*>(v_cache), attend_keys, n_attend, pos, scale,
+                     static_cast<float*>(nullptr), reinterpret_cast<_Float16*>(out_h), n_head,
+                     n_kv_head, dense_mode);
+  return Status();
+}
+
 int kolibri_swa_attention(const float* q, const uint16_t* k_cache,
                           const uint16_t* v_cache, const float* k_cur,
                           const float* v_cur, uint32_t pos_start, uint32_t ring,
@@ -1560,17 +2521,9 @@ int kolibri_swa_attention(const float* q, const uint16_t* k_cache,
                           uint32_t n, uint32_t n_head, uint32_t n_kv_head,
                           uint32_t head_dim, uint32_t window,
                           hipStream_t stream) {
-  if (n == 0) return 0;
-  if (head_dim != 128u || n_kv_head == 0 || n_head % n_kv_head != 0) return 1;
-  const uint32_t ratio = n_head / n_kv_head;
-  if (ratio != 12u) return 1;
-  dim3 grid(n_kv_head, n);
-  hipLaunchKernelGGL((SwaGqa128Kernel<12>), grid, dim3(32 * 12), 0, stream, q,
-                     reinterpret_cast<const _Float16*>(k_cache),
-                     reinterpret_cast<const _Float16*>(v_cache), k_cur, v_cur,
-                     pos_start, ring, pos, scale, out, n_head, n_kv_head,
-                     window);
-  return Status();
+  return kolibri_swa_attention2(q, k_cache, v_cache, k_cur, v_cur, pos_start,
+                                ring, pos, scale, out, n, n_head, n_kv_head,
+                                head_dim, window, nullptr, stream);
 }
 
 
@@ -1613,6 +2566,38 @@ int kolibri_score_keys(const float* q, uint32_t n_head,
   return Status();
 }
 
+int kolibri_slotmap_build(const int32_t* pool_blocks, uint16_t* slotmap, uint32_t n,
+                          uint32_t n_pool_blocks, uint32_t stride, hipStream_t stream) {
+  if (n == 0) return 0;
+  if (n_pool_blocks == 0 || n_pool_blocks > 65535u) return 1;
+  hipLaunchKernelGGL(SlotMapKernel, dim3(n), dim3(256), 0, stream, pool_blocks, slotmap,
+                     n_pool_blocks, stride);
+  return Status();
+}
+
+int kolibri_score_keys_wmma(const float* q, uint32_t n_head, const uint16_t* k_cache,
+                            const int32_t* pool_blocks, const uint16_t* slotmap,
+                            const int32_t* pos, float* scores, int32_t* cand_keys,
+                            uint32_t n, uint32_t n_cand, uint32_t n_kv_head,
+                            uint32_t n_route, uint32_t head_dim, uint32_t block_size,
+                            uint32_t n_sink, uint32_t n_recent, int use_pool,
+                            uint32_t n_blk, uint32_t slot_stride, hipStream_t stream) {
+  if (n == 0 || n_cand == 0) return 0;
+  if (head_dim != 128u || block_size != 16u || n_route == 0 || n_route > 12u ||
+      cand_keys == nullptr) {
+    return 1;
+  }
+  if (use_pool && (pool_blocks == nullptr || slotmap == nullptr || n_cand % 16u != 0)) return 1;
+  if (n_blk > 32768u) return 1;
+  const float scale = 1.0f / (static_cast<float>(n_route) * sqrtf(128.0f));
+  const size_t smem = use_pool ? static_cast<size_t>((n_blk + 1u) >> 1u) * sizeof(uint32_t) : 0u;
+  hipLaunchKernelGGL(ScoreKeysWmmaKernel, dim3((n + 15u) / 16u), dim3(512), smem, stream, q,
+                     n_head, reinterpret_cast<const _Float16*>(k_cache), pool_blocks, slotmap,
+                     pos, scores, cand_keys, n, n_cand, n_kv_head, n_route, n_sink, n_recent,
+                     use_pool, n_blk, use_pool ? n_cand / 16u : 0u, slot_stride, scale);
+  return Status();
+}
+
 int kolibri_topk_radix(const float* scores, const int32_t* map_keys,
                        int32_t* out_idx, uint32_t n, uint32_t count,
                        uint32_t k, uint32_t out_stride, hipStream_t stream) {
@@ -1635,6 +2620,40 @@ int kolibri_append_always_keys(int32_t* attend_keys, const int32_t* pos,
   return Status();
 }
 
+int kolibri_sparse_gqa_attention2(const float* q, const uint16_t* k_cache,
+                                  const uint16_t* v_cache,
+                                  const int32_t* attend_keys, uint32_t n_attend,
+                                  const int32_t* pos, float scale, float* out,
+                                  uint32_t n, uint32_t n_head,
+                                  uint32_t n_kv_head, uint32_t head_dim,
+                                  int dense_mode, float* part,
+                                  hipStream_t stream) {
+  if (n == 0) return 0;
+  if (head_dim != 128u || n_kv_head == 0 || n_head % n_kv_head != 0) return 1;
+  const uint32_t ratio = n_head / n_kv_head;
+  if (ratio != 12u) return 1;
+  if (n > 16u) {  // prefill chunk: WMMA per token (12 heads as columns, gathered keys as rows)
+    hipLaunchKernelGGL(SparseWmmaKernel, dim3(n_kv_head, n), dim3(32 * kSpWaves), 0,
+                       stream, q, reinterpret_cast<const _Float16*>(k_cache),
+                       reinterpret_cast<const _Float16*>(v_cache), attend_keys,
+                       n_attend, pos, scale, out, static_cast<_Float16*>(nullptr), n_head,
+                       n_kv_head, dense_mode);
+    return Status();
+  }
+  const uint32_t nsplit = PickSplit(n, n_kv_head, n_attend, part);
+  dim3 grid(n_kv_head, n, nsplit);
+  hipLaunchKernelGGL((SparseGqa128Kernel<12>), grid, dim3(32 * 12), 0, stream,
+                     q, reinterpret_cast<const _Float16*>(k_cache),
+                     reinterpret_cast<const _Float16*>(v_cache), attend_keys,
+                     n_attend, pos, scale, out, n_head, n_kv_head, dense_mode,
+                     part, nsplit);
+  if (nsplit > 1u) {
+    hipLaunchKernelGGL(AttnCombineKernel, dim3(n_head, n), dim3(128), 0,
+                       stream, part, out, n_head, nsplit);
+  }
+  return Status();
+}
+
 int kolibri_sparse_gqa_attention(const float* q, const uint16_t* k_cache,
                                  const uint16_t* v_cache,
                                  const int32_t* attend_keys, uint32_t n_attend,
@@ -1642,16 +2661,10 @@ int kolibri_sparse_gqa_attention(const float* q, const uint16_t* k_cache,
                                  uint32_t n, uint32_t n_head,
                                  uint32_t n_kv_head, uint32_t head_dim,
                                  int dense_mode, hipStream_t stream) {
-  if (n == 0) return 0;
-  if (head_dim != 128u || n_kv_head == 0 || n_head % n_kv_head != 0) return 1;
-  const uint32_t ratio = n_head / n_kv_head;
-  if (ratio != 12u) return 1;
-  dim3 grid(n_kv_head, n);
-  hipLaunchKernelGGL((SparseGqa128Kernel<12>), grid, dim3(32 * 12), 0, stream,
-                     q, reinterpret_cast<const _Float16*>(k_cache),
-                     reinterpret_cast<const _Float16*>(v_cache), attend_keys,
-                     n_attend, pos, scale, out, n_head, n_kv_head, dense_mode);
-  return Status();
+  return kolibri_sparse_gqa_attention2(q, k_cache, v_cache, attend_keys,
+                                       n_attend, pos, scale, out, n, n_head,
+                                       n_kv_head, head_dim, dense_mode,
+                                       nullptr, stream);
 }
 
 }  // extern "C"

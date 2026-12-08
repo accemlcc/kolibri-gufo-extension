@@ -31,6 +31,16 @@ struct ContentSpan {
   std::size_t size = 0;
 };
 
+/// The model writes the arguments of a tool call in a format that changes from call to call (one line, or indented over
+/// several). The client gets them re-formatted, so the history of the next request can only render the call the way the
+/// model wrote it if that text was kept: the scanner remembers the raw arguments of every complete call it reads, keyed by
+/// name and the canonical JSON of the arguments, and the renderer looks them up. Bounded; a miss (after a restart) renders
+/// the canonical form.
+void RememberToolArguments(std::string_view name, std::string_view canonical_json,
+                           std::string_view raw);
+[[nodiscard]] bool RecallToolArguments(std::string_view name, std::string_view canonical_json,
+                                       std::string* raw);
+
 [[nodiscard]] std::string RenderChat(
     const ext::ChatRequest& request,
     std::vector<ContentSpan>* content_spans = nullptr,
