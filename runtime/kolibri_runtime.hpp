@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -151,7 +152,7 @@ class Session {
  public:
   static constexpr std::uint32_t kPrefillMax = 2048;
   static constexpr std::uint32_t kSparseSubChunk = 256;
-  static constexpr std::uint32_t kVerifyMax = 8;
+  static constexpr std::uint32_t kVerifyMax = 16;
 
   ~Session();
   Session(const Session&) = delete;
@@ -178,6 +179,12 @@ class Session {
 
   /// Single-token decode step updating `LastLogits()`.
   bool Step(std::int32_t token, std::string* error);
+
+  /// One decode step of several different sessions at once: tokens[i] is fed to sessions[i] and every
+  /// session's last_logits() holds the result. The weights are read once for the whole batch (2..kVerifyMax
+  /// sessions, all of one model, no session twice). sessions[0]'s scratch buffers serve as the shared arena.
+  static bool StepBatch(std::span<Session* const> sessions, std::span<const std::int32_t> tokens,
+                        std::string* error);
 
   /// Multi-token verify pass (1..kVerifyMax tokens) for prompt-lookup
   /// speculation, saving overwritten SWA ring slots before running.
@@ -211,6 +218,12 @@ class Session {
     return state_bytes_;
   }
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+  /// For the next prefill chunks: call `yield` after about every n_layer / groups layers (groups <= 1 or an
+  /// empty `yield` switches it off).
+  void SetPrefillYield(std::size_t groups, std::function<void()> yield) {
+    prefill_yield_groups_ = yield ? std::max<std::size_t>(groups, 1) : 1;
+    prefill_yield_ = std::move(yield);
+  }
   [[nodiscard]] const std::vector<std::int32_t>& History() const noexcept {
     return history_;
   }
@@ -238,15 +251,25 @@ class Session {
   explicit Session(const Model& model, std::uint32_t max_context)
       : model_(model), max_context_(max_context) {}
 
+  // bsess != nullptr: one token of each of `tokens.size()` different sessions (a decode batch); the shared
+  // operations run once for all of them, the attention of token i uses bsess[i]'s own caches and position.
   bool EvalChunk(std::span<const std::int32_t> tokens, std::uint32_t pos_start,
                  bool compute_last_logits, std::vector<float>* logits_out,
-                 bool compute_all_logits, std::string* error);
+                 bool compute_all_logits, std::string* error,
+                 Session* const* bsess = nullptr);
 
   const Model& model_;
   std::uint32_t max_context_ = 0;
   std::uint32_t position_ = 0;
   std::uint64_t state_bytes_ = 0;
   hipStream_t stream_ = nullptr;
+  // Host hook for prefill chunks: called between layer groups so that the host can run a decode round of
+  // other sessions (the layers keep the arithmetic of an unsplit pass).
+  std::function<void()> prefill_yield_;
+  std::size_t prefill_yield_groups_ = 1;
+  hipStream_t stream2_ = nullptr;       // decode: independent kernels (shared expert, K / V projection) overlap the main chain
+  hipEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+  void* d_gemv_scratch2_ = nullptr;     // GEMV scratch of stream2_
   void* blas_ = nullptr;
   WriteHook write_hook_ = nullptr;
   void* write_hook_data_ = nullptr;
@@ -287,11 +310,13 @@ class Session {
   float* d_q_ = nullptr;             // [kPrefillMax][n_head * head_dim]
   float* d_k_ = nullptr;             // [kPrefillMax][n_head_kv * head_dim]
   float* d_v_ = nullptr;             // [kPrefillMax][n_head_kv * head_dim]
+  float* d_attn_part_ = nullptr;     // split-KV decode scratch: 192*12*132 floats
   float* d_attn_out_ = nullptr;      // [kPrefillMax][n_head * head_dim]
   std::uint16_t* d_attn_out_h_ = nullptr;  // [kPrefillMax][n_head * head_dim]
 
   // Sparse routing scratch
   std::int32_t* d_pool_blocks_ = nullptr;  // [kPrefillMax][pool_top_k_blocks]
+  std::uint16_t* d_slotmap_ = nullptr;     // [kPrefillMax][max_blks]: slot of a key block in the token's pool row
   float* d_scores_ = nullptr;        // [kSparseSubChunk][max_cand]
   std::int32_t* d_cand_keys_ = nullptr;    // [kSparseSubChunk][max_cand]
   std::int32_t* d_attend_keys_ = nullptr;  // [kPrefillMax][n_attend]

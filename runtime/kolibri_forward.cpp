@@ -57,22 +57,7 @@ bool LaunchProj(const DeviceTensor& w, const float* x_f32,
                 std::string* error) {
   if (n > kDecodeMax) {
     if (w.type == KOLIBRI_TYPE_F32) {
-      if (blas != nullptr) {
-        const float alpha = 1.0f;
-        const float beta = 0.0f;
-        if (hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                         static_cast<int>(m), static_cast<int>(n),
-                         static_cast<int>(k), &alpha,
-                         static_cast<const float*>(w.ptr), static_cast<int>(k),
-                         x_f32, static_cast<int>(k), &beta, y,
-                         static_cast<int>(m)) != HIPBLAS_STATUS_SUCCESS) {
-          if (error) {
-            *error = std::string("kolibri1: hipblasSgemm failed in ") + op;
-          }
-          return false;
-        }
-        return true;
-      }
+      // the router: plain FP32 tiled GEMM (about twice hipBLAS's speed at this shape)
       return CheckKernel(
           kolibri_sgemm_nt(x_f32, static_cast<const float*>(w.ptr), y, n, m, k,
                            stream),
@@ -142,6 +127,12 @@ Session::~Session() {
   if (blas_ != nullptr) {
     (void)hipblasDestroy(static_cast<hipblasHandle_t>(blas_));
   }
+  if (stream2_ != nullptr) {
+    (void)hipStreamSynchronize(stream2_);
+    (void)hipStreamDestroy(stream2_);
+  }
+  if (ev_fork_ != nullptr) (void)hipEventDestroy(ev_fork_);
+  if (ev_join_ != nullptr) (void)hipEventDestroy(ev_join_);
   if (stream_ != nullptr) {
     (void)hipStreamSynchronize(stream_);
     (void)hipStreamDestroy(stream_);
@@ -273,6 +264,8 @@ std::unique_ptr<Session> Session::Create(const Model& model,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_v_, static_cast<std::size_t>(kPrefillMax) * kv_row_elems,
                 &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_attn_part_, static_cast<std::size_t>(192) * 12 * 132,
+                &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_attn_out_, static_cast<std::size_t>(kPrefillMax) * q_dim,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_attn_out_h_,
@@ -280,6 +273,8 @@ std::unique_ptr<Session> Session::Create(const Model& model,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_pool_blocks_,
                 static_cast<std::size_t>(kPrefillMax) * cfg.pool_top_k_blocks,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_slotmap_, static_cast<std::size_t>(kPrefillMax) * max_blks,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_scores_,
                 static_cast<std::size_t>(kSparseSubChunk) * max_cand,
@@ -336,6 +331,21 @@ std::unique_ptr<Session> Session::Create(const Model& model,
     return nullptr;
   }
   s->d_gemv_scratch_ = gemv_raw;
+  {
+    // second stream for independent decode kernels; own GEMV scratch (zeroed: it holds split counters)
+    std::uint8_t* gemv_raw2 = nullptr;
+    if (AllocBuf(&gemv_raw2, kolibri_gemv_scratch_bytes(), &s->owned_allocs_, nullptr, error) &&
+        hipMemset(gemv_raw2, 0, kolibri_gemv_scratch_bytes()) == hipSuccess &&
+        hipStreamCreateWithFlags(&s->stream2_, hipStreamNonBlocking) == hipSuccess &&
+        hipEventCreateWithFlags(&s->ev_fork_, hipEventDisableTiming) == hipSuccess &&
+        hipEventCreateWithFlags(&s->ev_join_, hipEventDisableTiming) == hipSuccess) {
+      s->d_gemv_scratch2_ = gemv_raw2;
+    } else {
+      s->d_gemv_scratch2_ = nullptr;  // fall back to the single stream
+      if (s->stream2_ != nullptr) { (void)hipStreamDestroy(s->stream2_); s->stream2_ = nullptr; }
+      if (error) error->clear();
+    }
+  }
   s->last_logits_.resize(cfg.n_vocab, 0.0f);
   s->pass_logits_.resize(static_cast<std::size_t>(kVerifyMax) * cfg.n_vocab,
                          0.0f);
@@ -388,7 +398,7 @@ bool Session::RebuildBlockKeys(std::string* error) {
 bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                         std::uint32_t pos_start, bool compute_last_logits,
                         std::vector<float>* logits_out, bool compute_all_logits,
-                        std::string* error) {
+                        std::string* error, Session* const* bsess) {
   const auto& cfg = model_.config();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   if (n == 0 || n > kPrefillMax) {
@@ -401,7 +411,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   }
 
   for (std::uint32_t t = 0; t < n; ++t) {
-    h_pos_[t] = static_cast<std::int32_t>(pos_start + t);
+    h_pos_[t] = bsess != nullptr ? static_cast<std::int32_t>(bsess[t]->position_)
+                                 : static_cast<std::int32_t>(pos_start + t);
   }
   if (hipMemcpyAsync(d_tokens_, tokens.data(), n * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess ||
@@ -437,7 +448,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   const bool dense_sparse_mode =
       (cfg.indexer_top_k == 0) || (total_kv <= n_attend);
   const bool use_pool = !dense_sparse_mode && (total_kv > pool_size);
-  if (!dense_sparse_mode) {
+  if (!dense_sparse_mode || (bsess != nullptr && cfg.indexer_top_k > 0)) {
     // Sink/recent keys depend only on positions, not on the layer: compute
     // them once for all rows; each sub-chunk's top-k fills the front.
     if (!CheckKernel(
@@ -450,11 +461,14 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   }
 
   const auto& layers = model_.layers();
+  bool norm_ready = false;  // d_norm_ already holds this layer's attn_norm (fused into the last layer's tail)
   for (std::uint32_t il = 0; il < cfg.n_layer; ++il) {
     const auto& L = layers[il];
+    const bool have_norm = norm_ready;
+    norm_ready = false;
 
     // 1. Pre-attention RMSNorm
-    if (!CheckKernel(
+    if (!have_norm && !CheckKernel(
             kolibri_rms_norm(d_hidden_,
                              static_cast<const float*>(L.attn_norm.ptr),
                              d_norm_, n, cfg.d_model, cfg.d_model,
@@ -464,7 +478,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     }
     const std::uint16_t* norm_h = nullptr;
     if (batched) {
-      if (!CheckKernel(
+      if (!have_norm &&  // the previous layer's fused tail already wrote the binary16 copy
+          !CheckKernel(
               kolibri_cast_f32_to_f16(
                   d_norm_, d_norm_h_,
                   static_cast<std::uint64_t>(n) * cfg.d_model, stream_),
@@ -475,47 +490,187 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     }
 
     // 2. Q / K / V projections + QK RMSNorm + NeoX RoPE (SWA layers only!)
+    // Q / K RMSNorm and the SWA rotation run in one kernel (head_dim 128, K projection present)
+    const bool fuse_qk = L.has_kv && cfg.head_dim == 128u;
+    // decode / verify: the K / V projection does not depend on wq, so it runs on the second stream
+    const bool par = !batched && stream2_ != nullptr && d_gemv_scratch2_ != nullptr;
+    bool kv_async = false;
+    // prefill: the WMMA attention kernels write binary16 straight into the input of wo (a last sub-chunk of
+    // 1..16 tokens would use the scalar float kernel: then the old float output + cast is used)
+    const bool attn_to_h = batched && (n % kSparseSubChunk == 0 || n % kSparseSubChunk > 16u);
+    if (par && L.has_kv) {
+      if (hipEventRecord(ev_fork_, stream_) != hipSuccess ||
+          hipStreamWaitEvent(stream2_, ev_fork_, 0) != hipSuccess ||
+          !LaunchProjPair(L.wk, d_k_, kv_dim, L.wv, d_v_, kv_dim, d_norm_, norm_h, cfg.d_model, n,
+                          d_gemv_scratch2_, blas, stream2_, "wkv", error) ||
+          hipEventRecord(ev_join_, stream2_) != hipSuccess) {
+        if (error && error->empty()) *error = "kolibri1: second-stream K/V projection failed";
+        return false;
+      }
+      kv_async = true;
+    }
     if (!LaunchProj(L.wq, d_norm_, norm_h, d_q_, q_dim, cfg.d_model, n,
                     d_gemv_scratch_, blas, stream_, "wq", error) ||
-        !CheckKernel(
-            kolibri_rms_norm(d_q_, static_cast<const float*>(L.attn_q_norm.ptr),
-                             d_q_, n * cfg.n_head, cfg.head_dim, cfg.head_dim,
-                             cfg.rms_norm_eps, stream_),
-            "q_norm", error)) {
+        (!fuse_qk &&
+         !CheckKernel(
+             kolibri_rms_norm(d_q_, static_cast<const float*>(L.attn_q_norm.ptr),
+                              d_q_, n * cfg.n_head, cfg.head_dim, cfg.head_dim,
+                              cfg.rms_norm_eps, stream_),
+             "q_norm", error))) {
       return false;
     }
 
     if (L.has_kv) {
-      if (!LaunchProjPair(L.wk, d_k_, kv_dim, L.wv, d_v_, kv_dim, d_norm_,
+      if (kv_async) {
+        if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
+          if (error) *error = "kolibri1: stream wait failed";
+          return false;
+        }
+      } else if (!LaunchProjPair(L.wk, d_k_, kv_dim, L.wv, d_v_, kv_dim, d_norm_,
                           norm_h, cfg.d_model, n, d_gemv_scratch_, blas,
-                          stream_, "wkv", error) ||
-          !CheckKernel(
-              kolibri_rms_norm(d_k_,
-                               static_cast<const float*>(L.attn_k_norm.ptr),
-                               d_k_, n * cfg.n_head_kv, cfg.head_dim,
-                               cfg.head_dim, cfg.rms_norm_eps, stream_),
-              "k_norm", error)) {
+                          stream_, "wkv", error)) {
+        return false;
+      }
+      if (fuse_qk) {
+        if (!CheckKernel(
+                kolibri_qk_norm_rope(
+                    d_q_, d_k_, static_cast<const float*>(L.attn_q_norm.ptr),
+                    static_cast<const float*>(L.attn_k_norm.ptr),
+                    L.is_swa ? d_rope_table_ : nullptr, n, cfg.n_head,
+                    cfg.n_head_kv, cfg.head_dim, cfg.rms_norm_eps, stream_),
+                "qk_norm_rope", error)) {
+          return false;
+        }
+      } else if (!CheckKernel(
+                     kolibri_rms_norm(
+                         d_k_, static_cast<const float*>(L.attn_k_norm.ptr),
+                         d_k_, n * cfg.n_head_kv, cfg.head_dim, cfg.head_dim,
+                         cfg.rms_norm_eps, stream_),
+                     "k_norm", error)) {
         return false;
       }
     }
 
-    if (L.is_swa) {
+    if (bsess != nullptr) {
+      // Decode batch: token i belongs to session bsess[i]; its attention runs alone (n = 1) on that session's
+      // caches, in rows q/k/v/out/pool/attend row i of this arena.
+      if (L.is_swa && !fuse_qk &&
+          !CheckKernel(kolibri_rope_neox_qk(d_q_, d_k_, d_rope_table_, n, cfg.n_head, cfg.n_head_kv,
+                                            cfg.head_dim, stream_),
+                       "rope_qk", error)) {
+        return false;
+      }
+      for (std::uint32_t i = 0; i < n; ++i) {
+        Session& S = *bsess[i];
+        const std::uint32_t pos_i = S.position_;
+        const float* q_i = d_q_ + static_cast<std::size_t>(i) * q_dim;
+        float* out_i = d_attn_out_ + static_cast<std::size_t>(i) * q_dim;
+        const std::int32_t* pos_ptr = d_pos_ + i;
+        if (L.is_swa) {
+          if (!CheckKernel(
+                  kolibri_swa_attention2(q_i, S.swa_k_[L.swa_slot], S.swa_v_[L.swa_slot],
+                                         d_k_ + static_cast<std::size_t>(i) * kv_dim,
+                                         d_v_ + static_cast<std::size_t>(i) * kv_dim, pos_i, cfg.n_swa,
+                                         pos_ptr, attn_scale, out_i, 1, cfg.n_head, cfg.n_head_kv,
+                                         cfg.head_dim, cfg.n_swa, d_attn_part_, stream_),
+                  "swa_attention", error) ||
+              !CheckKernel(
+                  kolibri_kv_store_f16(d_k_ + static_cast<std::size_t>(i) * kv_dim,
+                                       d_v_ + static_cast<std::size_t>(i) * kv_dim, S.swa_k_[L.swa_slot],
+                                       S.swa_v_[L.swa_slot], cfg.n_swa, pos_ptr, 1, cfg.n_head_kv,
+                                       cfg.head_dim, /*round_nvfp4=*/0, stream_),
+                  "swa_kv_store", error)) {
+            return false;
+          }
+          continue;
+        }
+        const std::uint32_t kv_slot = L.sparse_kv_slot;
+        if (L.has_kv) {
+          if (!CheckKernel(
+                  kolibri_kv_store_f16(d_k_ + static_cast<std::size_t>(i) * kv_dim,
+                                       d_v_ + static_cast<std::size_t>(i) * kv_dim, S.sparse_k_[kv_slot],
+                                       S.sparse_v_[kv_slot], max_context_, pos_ptr, 1, cfg.n_head_kv,
+                                       cfg.head_dim, cfg.indexer_top_k > 0 ? 1 : 0, stream_),
+                  "sparse_kv_store", error)) {
+            return false;
+          }
+          if (cfg.indexer_top_k > 0 &&
+              !CheckKernel(
+                  kolibri_update_block_keys(S.sparse_k_[kv_slot], S.sparse_k_blk_[kv_slot], pos_i, 1,
+                                            cfg.n_head_kv, cfg.head_dim, cfg.pool_block_size, stream_),
+                  "update_block_keys", error)) {
+            return false;
+          }
+        }
+        const std::uint32_t total_i = pos_i + 1;
+        const bool dense_i = (cfg.indexer_top_k == 0) || (total_i <= n_attend);
+        if (dense_i) {
+          if (!CheckKernel(
+                  kolibri_sparse_gqa_attention2(q_i, S.sparse_k_[kv_slot], S.sparse_v_[kv_slot], nullptr,
+                                                n_attend, pos_ptr, attn_scale, out_i, 1, cfg.n_head,
+                                                cfg.n_head_kv, cfg.head_dim, /*dense_mode=*/1,
+                                                d_attn_part_, stream_),
+                  "dense_gqa_attention", error)) {
+            return false;
+          }
+          continue;
+        }
+        const bool pool_i = total_i > pool_size;
+        const std::uint32_t n_blk_i = total_i / cfg.pool_block_size;
+        const std::uint32_t n_cand_i = pool_i ? pool_size : total_i;
+        std::int32_t* pool_row = d_pool_blocks_ + static_cast<std::size_t>(i) * cfg.pool_top_k_blocks;
+        if (L.is_indexer && pool_i) {
+          if (!CheckKernel(kolibri_score_blocks(q_i, cfg.n_head, S.sparse_k_blk_[kv_slot], pos_ptr,
+                                                d_scores_, 1, n_blk_i, n_route, cfg.head_dim,
+                                                cfg.pool_block_size, stream_),
+                           "score_blocks", error) ||
+              !CheckKernel(kolibri_topk_radix(d_scores_, nullptr, pool_row, 1, n_blk_i,
+                                              cfg.pool_top_k_blocks, cfg.pool_top_k_blocks, stream_),
+                           "topk_blocks", error)) {
+            return false;
+          }
+        }
+        std::int32_t* attend_row = d_attend_keys_ + static_cast<std::size_t>(i) * n_attend;
+        if (!CheckKernel(kolibri_score_keys(q_i, cfg.n_head, S.sparse_k_[kv_slot],
+                                            pool_i ? pool_row : nullptr, pos_ptr, d_scores_, d_cand_keys_,
+                                            1, n_cand_i, cfg.n_head_kv, n_route, cfg.head_dim,
+                                            cfg.pool_block_size, cfg.n_sink, cfg.n_recent,
+                                            pool_i ? 1 : 0, stream_),
+                         "score_keys", error) ||
+            !CheckKernel(kolibri_topk_radix(d_scores_, d_cand_keys_, attend_row, 1, n_cand_i,
+                                            cfg.indexer_top_k, n_attend, stream_),
+                         "topk_keys", error) ||
+            !CheckKernel(kolibri_sparse_gqa_attention2(q_i, S.sparse_k_[kv_slot], S.sparse_v_[kv_slot],
+                                                       attend_row, n_attend, pos_ptr, attn_scale, out_i, 1,
+                                                       cfg.n_head, cfg.n_head_kv, cfg.head_dim,
+                                                       /*dense_mode=*/0, d_attn_part_, stream_),
+                         "sparse_gqa_attention", error)) {
+          return false;
+        }
+      }
+    } else if (L.is_swa) {
       // SWA layers apply half-split NeoX RoPE to Q and K; sparse layers are NoPE.
       // Run SWA attention BEFORE updating the 513-slot ring cache (reading
       // kp >= pos_start directly from d_k_/d_v_ and kp < pos_start from the
       // unmodified ring cache), then store only the final min(n, n_swa) rows.
       const std::uint32_t tail_off = (n > cfg.n_swa) ? (n - cfg.n_swa) : 0u;
       const std::uint32_t tail_n = n - tail_off;
-      if (!CheckKernel(kolibri_rope_neox_qk(d_q_, d_k_, d_rope_table_, n,
-                                            cfg.n_head, cfg.n_head_kv,
-                                            cfg.head_dim, stream_),
-                       "rope_qk", error) ||
+      if ((!fuse_qk &&
+           !CheckKernel(kolibri_rope_neox_qk(d_q_, d_k_, d_rope_table_, n,
+                                             cfg.n_head, cfg.n_head_kv,
+                                             cfg.head_dim, stream_),
+                        "rope_qk", error)) ||
           !CheckKernel(
-              kolibri_swa_attention(d_q_, swa_k_[L.swa_slot],
+              attn_to_h
+                  ? kolibri_swa_attention_h(d_q_, swa_k_[L.swa_slot], swa_v_[L.swa_slot], d_k_, d_v_,
+                                            pos_start, cfg.n_swa, d_pos_, attn_scale, d_attn_out_h_,
+                                            n, cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_swa,
+                                            stream_)
+                  : kolibri_swa_attention2(d_q_, swa_k_[L.swa_slot],
                                     swa_v_[L.swa_slot], d_k_, d_v_, pos_start,
                                     cfg.n_swa, d_pos_, attn_scale, d_attn_out_,
                                     n, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
-                                    cfg.n_swa, stream_),
+                                    cfg.n_swa, d_attn_part_, stream_),
               "swa_attention", error)) {
         return false;
       }
@@ -557,16 +712,26 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
 
       if (dense_sparse_mode) {
         if (!CheckKernel(
-                kolibri_sparse_gqa_attention(
-                    d_q_, sparse_k_[kv_slot], sparse_v_[kv_slot], nullptr, 0,
+                attn_to_h
+                    ? kolibri_sparse_gqa_attention_h(
+                          d_q_, sparse_k_[kv_slot], sparse_v_[kv_slot], nullptr, n_attend, d_pos_,
+                          attn_scale, d_attn_out_h_, n, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
+                          /*dense_mode=*/1, stream_)
+                    : kolibri_sparse_gqa_attention2(
+                    d_q_, sparse_k_[kv_slot], sparse_v_[kv_slot], nullptr, n_attend,
                     d_pos_, attn_scale, d_attn_out_, n, cfg.n_head,
-                    cfg.n_head_kv, cfg.head_dim, /*dense_mode=*/1, stream_),
+                    cfg.n_head_kv, cfg.head_dim, /*dense_mode=*/1, d_attn_part_, stream_),
                 "dense_gqa_attention", error)) {
           return false;
         }
       } else {
         const std::uint32_t n_blk = total_kv / cfg.pool_block_size;
         const std::uint32_t n_cand = use_pool ? pool_size : total_kv;
+        const std::size_t max_blks_s =
+            std::max<std::size_t>(1, max_context_ / cfg.pool_block_size);
+        // prefill chunks: WMMA key scoring in tiles of 16 tokens (candidate layout unchanged)
+        const bool wmma_score = n > 16u && cfg.pool_block_size == 16u && n_route <= 12u &&
+                                (total_kv + 15u) / 16u <= 32768u && max_blks_s <= 65535u;
         for (std::uint32_t off = 0; off < n; off += kSparseSubChunk) {
           const std::uint32_t sn = std::min(kSparseSubChunk, n - off);
           const float* q_sub = d_q_ + static_cast<std::size_t>(off) * q_dim;
@@ -588,17 +753,35 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                     kolibri_topk_radix(d_scores_, nullptr, pool_sub, sn, n_blk,
                                        cfg.pool_top_k_blocks,
                                        cfg.pool_top_k_blocks, stream_),
-                    "topk_blocks", error)) {
+                    "topk_blocks", error) ||
+                (wmma_score &&
+                 !CheckKernel(
+                     kolibri_slotmap_build(
+                         pool_sub,
+                         d_slotmap_ + static_cast<std::size_t>(off) * max_blks_s, sn,
+                         cfg.pool_top_k_blocks, static_cast<std::uint32_t>(max_blks_s),
+                         stream_),
+                     "slotmap", error))) {
               return false;
             }
           }
           if (!CheckKernel(
-                  kolibri_score_keys(q_sub, cfg.n_head, sparse_k_[kv_slot],
-                                     use_pool ? pool_sub : nullptr, pos_sub,
-                                     d_scores_, d_cand_keys_, sn, n_cand,
-                                     cfg.n_head_kv, n_route, cfg.head_dim,
-                                     cfg.pool_block_size, cfg.n_sink,
-                                     cfg.n_recent, use_pool ? 1 : 0, stream_),
+                  wmma_score
+                      ? kolibri_score_keys_wmma(
+                            q_sub, cfg.n_head, sparse_k_[kv_slot],
+                            use_pool ? pool_sub : nullptr,
+                            d_slotmap_ + static_cast<std::size_t>(off) * max_blks_s,
+                            pos_sub, d_scores_, d_cand_keys_, sn, n_cand,
+                            cfg.n_head_kv, n_route, cfg.head_dim,
+                            cfg.pool_block_size, cfg.n_sink, cfg.n_recent,
+                            use_pool ? 1 : 0, (total_kv + 15u) / 16u,
+                            static_cast<std::uint32_t>(max_blks_s), stream_)
+                      : kolibri_score_keys(q_sub, cfg.n_head, sparse_k_[kv_slot],
+                                           use_pool ? pool_sub : nullptr, pos_sub,
+                                           d_scores_, d_cand_keys_, sn, n_cand,
+                                           cfg.n_head_kv, n_route, cfg.head_dim,
+                                           cfg.pool_block_size, cfg.n_sink,
+                                           cfg.n_recent, use_pool ? 1 : 0, stream_),
                   "score_keys", error) ||
               !CheckKernel(
                   kolibri_topk_radix(
@@ -608,13 +791,19 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                       sn, n_cand, cfg.indexer_top_k, n_attend, stream_),
                   "topk_keys", error) ||
               !CheckKernel(
-                  kolibri_sparse_gqa_attention(
+                  attn_to_h
+                      ? kolibri_sparse_gqa_attention_h(
+                            q_sub, sparse_k_[kv_slot], sparse_v_[kv_slot],
+                            d_attend_keys_ + static_cast<std::size_t>(off) * n_attend, n_attend,
+                            pos_sub, attn_scale, d_attn_out_h_ + static_cast<std::size_t>(off) * q_dim,
+                            sn, cfg.n_head, cfg.n_head_kv, cfg.head_dim, /*dense_mode=*/0, stream_)
+                      : kolibri_sparse_gqa_attention2(
                       q_sub, sparse_k_[kv_slot], sparse_v_[kv_slot],
                       d_attend_keys_ +
                           static_cast<std::size_t>(off) * n_attend,
                       n_attend, pos_sub, attn_scale, out_sub,
                       sn, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
-                      /*dense_mode=*/0, stream_),
+                      /*dense_mode=*/0, d_attn_part_, stream_),
                   "sparse_gqa_attention", error)) {
             return false;
           }
@@ -626,7 +815,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     // 3. Output projection Wo + fused post_attention_norm + residual add
     const std::uint16_t* attn_h = nullptr;
     if (batched) {
-      if (!CheckKernel(
+      if (!attn_to_h &&
+          !CheckKernel(
               kolibri_cast_f32_to_f16(d_attn_out_, d_attn_out_h_,
                                       static_cast<std::uint64_t>(n) * q_dim,
                                       stream_),
@@ -635,39 +825,39 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       }
       attn_h = d_attn_out_h_;
     }
-    if (!LaunchProj(L.wo, d_attn_out_, attn_h, d_proj_, cfg.d_model, q_dim, n,
-                    d_gemv_scratch_, blas, stream_, "wo", error) ||
-        !CheckKernel(
-            kolibri_rms_norm_add(
-                d_proj_, static_cast<const float*>(L.attn_post_norm.ptr),
-                d_hidden_, d_hidden_, n, cfg.d_model, cfg.rms_norm_eps,
-                stream_),
-            "post_attn_norm_add", error)) {
-      return false;
-    }
-
-    // 4. Pre-FFN RMSNorm
-    if (!CheckKernel(
-            kolibri_rms_norm(d_hidden_,
-                             static_cast<const float*>(L.ffn_norm.ptr), d_norm_,
-                             n, cfg.d_model, cfg.d_model, cfg.rms_norm_eps,
-                             stream_),
-            "ffn_norm", error)) {
-      return false;
-    }
-    norm_h = nullptr;
-    if (batched) {
-      if (!CheckKernel(
-              kolibri_cast_f32_to_f16(
-                  d_norm_, d_norm_h_,
-                  static_cast<std::uint64_t>(n) * cfg.d_model, stream_),
-              "cast_ffn_norm", error)) {
+    if (!batched) {
+      // decode / verify: wo, then post_attn_norm_add and the pre-FFN RMSNorm in one kernel
+      if (!LaunchProj(L.wo, d_attn_out_, attn_h, d_proj_, cfg.d_model, q_dim, n,
+                      d_gemv_scratch_, blas, stream_, "wo", error) ||
+          !CheckKernel(
+              kolibri_norm_add_norm(
+                  d_proj_, nullptr, 0,
+                  static_cast<const float*>(L.attn_post_norm.ptr), d_hidden_,
+                  static_cast<const float*>(L.ffn_norm.ptr), d_norm_, n,
+                  cfg.d_model, cfg.rms_norm_eps, stream_),
+              "post_attn_ffn_norm", error)) {
         return false;
       }
-      norm_h = d_norm_h_;
+    } else {
+      // prefill: wo, then post_attn_norm_add, the pre-FFN RMSNorm and its binary16 copy in one kernel
+      if (!LaunchProj(L.wo, d_attn_out_, attn_h, d_proj_, cfg.d_model, q_dim, n,
+                      d_gemv_scratch_, blas, stream_, "wo", error) ||
+          !CheckKernel(
+              kolibri_norm_add_norm_h(
+                  d_proj_, nullptr, 0,
+                  static_cast<const float*>(L.attn_post_norm.ptr), d_hidden_,
+                  static_cast<const float*>(L.ffn_norm.ptr), d_norm_, d_norm_h_, n,
+                  cfg.d_model, cfg.rms_norm_eps, stream_),
+              "post_attn_ffn_norm", error)) {
+        return false;
+      }
     }
+    norm_h = batched ? d_norm_h_ : nullptr;
 
     // 5. Dense FFN (layers 0..leading_dense-1) or MoE + Shared Expert
+    bool shexp_async = false;
+    bool fuse_tail_h = false;
+    bool fuse_tail = false;  // decode MoE: sum of the expert rows, post_ffw_norm_add and the next attn_norm in one kernel
     if (L.is_dense_ffn) {
       if (batched) {
         if (!LaunchProjPair(L.ffn_gate, d_ffn_gate_, cfg.d_ff, L.ffn_up,
@@ -714,6 +904,12 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       }
     } else {
       // Router: selection = logits + exp_probs_b; weight = sigmoid(logits)
+      // (decode / verify: the shared expert is independent of the router and the routed experts,
+      // it runs on the second stream and is joined before the fused tail)
+      if (par && hipEventRecord(ev_fork_, stream_) == hipSuccess &&
+          hipStreamWaitEvent(stream2_, ev_fork_, 0) == hipSuccess) {
+        shexp_async = true;
+      }
       const std::uint32_t n_slots = n * cfg.n_expert_used;
       const std::uint32_t max_cols = std::min<std::uint32_t>(n, kDecodeMax);
       if (!LaunchProj(L.ffn_gate_inp, d_norm_, norm_h, d_router_logits_,
@@ -744,34 +940,40 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           return false;
         }
       } else {
+        hipStream_t shstream = shexp_async ? stream2_ : stream_;
+        void* shs = shexp_async ? d_gemv_scratch2_ : d_gemv_scratch_;
         if (L.ffn_gate_shexp.type == L.ffn_up_shexp.type &&
             !IsFloatType(L.ffn_gate_shexp.type)) {
           if (!CheckKernel(
                   kolibri_gemv_swiglu(L.ffn_gate_shexp.type,
                                       L.ffn_gate_shexp.ptr, L.ffn_up_shexp.ptr,
                                       d_norm_, d_ffn_mid_, cfg.d_ff_shexp,
-                                      cfg.d_model, 0.0f, n, d_gemv_scratch_,
-                                      stream_),
+                                      cfg.d_model, 0.0f, n, shs,
+                                      shstream),
                   "shexp_gemv_swiglu", error)) {
             return false;
           }
         } else {
           if (!LaunchProj(L.ffn_gate_shexp, d_norm_, nullptr, d_ffn_gate_,
-                          cfg.d_ff_shexp, cfg.d_model, n, d_gemv_scratch_, blas,
-                          stream_, "shexp_gate", error) ||
+                          cfg.d_ff_shexp, cfg.d_model, n, shs, blas,
+                          shstream, "shexp_gate", error) ||
               !LaunchProj(L.ffn_up_shexp, d_norm_, nullptr, d_ffn_up_,
-                          cfg.d_ff_shexp, cfg.d_model, n, d_gemv_scratch_, blas,
-                          stream_, "shexp_up", error) ||
+                          cfg.d_ff_shexp, cfg.d_model, n, shs, blas,
+                          shstream, "shexp_up", error) ||
               !CheckKernel(kolibri_swiglu(d_ffn_gate_, d_ffn_up_, nullptr,
                                           d_ffn_mid_, n, cfg.d_ff_shexp,
-                                          stream_),
+                                          shstream),
                            "shexp_swiglu", error)) {
             return false;
           }
         }
         if (!LaunchProj(L.ffn_down_shexp, d_ffn_mid_, nullptr, d_proj_,
-                        cfg.d_model, cfg.d_ff_shexp, n, d_gemv_scratch_, blas,
-                        stream_, "shexp_down", error)) {
+                        cfg.d_model, cfg.d_ff_shexp, n, shs, blas,
+                        shstream, "shexp_down", error)) {
+          return false;
+        }
+        if (shexp_async && hipEventRecord(ev_join_, stream2_) != hipSuccess) {
+          if (error) *error = "kolibri1: event record failed";
           return false;
         }
       }
@@ -832,11 +1034,15 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                                        d_routed_bounds_, d_routed_tiles_,
                                        n_tiles, d_exp_out_h_, cfg.d_model,
                                        cfg.d_ff_exp, stream_),
-                "f16_routed_down", error) ||
-            !CheckKernel(kolibri_sum_slots_add_f16(d_exp_out_h_, d_proj_, n,
-                                                   cfg.n_expert_used,
-                                                   cfg.d_model, stream_),
-                         "sum_slots_add_f16", error)) {
+                "f16_routed_down", error)) {
+          return false;
+        }
+        if (il + 1 < cfg.n_layer) {
+          fuse_tail_h = true;  // sum of the expert rows, post_ffw_norm_add, next attn_norm + its copy: one kernel
+        } else if (!CheckKernel(kolibri_sum_slots_add_f16(d_exp_out_h_, d_proj_, n,
+                                                          cfg.n_expert_used,
+                                                          cfg.d_model, stream_),
+                                "sum_slots_add_f16", error)) {
           return false;
         }
       } else {
@@ -881,24 +1087,56 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                                      d_expert_ids_, nullptr, 0.0f, d_exp_out_,
                                      cfg.d_model, cfg.d_ff_exp, n_slots,
                                      max_cols, stream_),
-                "exps_down", error) ||
-            !CheckKernel(kolibri_sum_slots_add(d_exp_out_, d_proj_, n,
-                                               cfg.n_expert_used, cfg.d_model,
-                                               stream_),
-                         "sum_slots_add", error)) {
+                "exps_down", error)) {
           return false;
         }
+        fuse_tail = true;
       }
     }
 
     // 6. Fused post_ffw_norm + residual add
-    if (!CheckKernel(
+    if (fuse_tail) {
+      if (shexp_async && hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
+        if (error) *error = "kolibri1: stream wait failed";
+        return false;
+      }
+      const bool has_next = il + 1 < cfg.n_layer;
+      if (!CheckKernel(
+              kolibri_norm_add_norm(
+                  d_proj_, d_exp_out_, cfg.n_expert_used,
+                  static_cast<const float*>(L.ffn_post_norm.ptr), d_hidden_,
+                  has_next ? static_cast<const float*>(layers[il + 1].attn_norm.ptr)
+                           : nullptr,
+                  d_norm_, n, cfg.d_model, cfg.rms_norm_eps, stream_),
+              "post_ffw_next_norm", error)) {
+        return false;
+      }
+      norm_ready = has_next;
+    } else if (fuse_tail_h) {
+      if (!CheckKernel(
+              kolibri_norm_add_norm_h(
+                  d_proj_, d_exp_out_h_, cfg.n_expert_used,
+                  static_cast<const float*>(L.ffn_post_norm.ptr), d_hidden_,
+                  static_cast<const float*>(layers[il + 1].attn_norm.ptr), d_norm_,
+                  d_norm_h_, n, cfg.d_model, cfg.rms_norm_eps, stream_),
+              "post_ffw_next_norm", error)) {
+        return false;
+      }
+      norm_ready = true;
+    } else if (!CheckKernel(
             kolibri_rms_norm_add(
                 d_proj_, static_cast<const float*>(L.ffn_post_norm.ptr),
                 d_hidden_, d_hidden_, n, cfg.d_model, cfg.rms_norm_eps,
                 stream_),
             "post_ffw_norm_add", error)) {
       return false;
+    }
+    // prefill chunk: let the host decode other sessions between layer groups
+    if (batched && prefill_yield_groups_ > 1 && prefill_yield_ && il + 1 < cfg.n_layer) {
+      const std::uint32_t per_group =
+          (cfg.n_layer + static_cast<std::uint32_t>(prefill_yield_groups_) - 1u) /
+          static_cast<std::uint32_t>(prefill_yield_groups_);
+      if (per_group > 0 && (il + 1) % per_group == 0) prefill_yield_();
     }
   }
 
@@ -986,6 +1224,49 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
                     tokens.begin() + offset + chunk);
     position_ += static_cast<std::uint32_t>(chunk);
     offset += chunk;
+  }
+  return true;
+}
+
+bool Session::StepBatch(std::span<Session* const> sessions, std::span<const std::int32_t> tokens,
+                        std::string* error) {
+  const std::size_t n = sessions.size();
+  if (n < 2 || n > kVerifyMax || tokens.size() != n) {
+    if (error) *error = "kolibri1: StepBatch size out of range";
+    return false;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    if (sessions[i] == nullptr || &sessions[i]->model_ != &sessions[0]->model_) {
+      if (error) *error = "kolibri1: StepBatch sessions of different models";
+      return false;
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      if (sessions[j] == sessions[i]) {
+        if (error) *error = "kolibri1: StepBatch session twice";
+        return false;
+      }
+    }
+    if (sessions[i]->position_ + 1 > sessions[i]->max_context_) {
+      if (error) *error = "kolibri1: StepBatch context limit";
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    Session& s = *sessions[i];
+    if (s.write_hook_ != nullptr) s.write_hook_(s.write_hook_data_, s.position_, s.position_ + 1);
+  }
+  Session& arena = *sessions[0];
+  if (!arena.EvalChunk(tokens, 0, /*compute_last_logits=*/false, nullptr, /*compute_all_logits=*/true, error,
+                       sessions.data())) {
+    return false;
+  }
+  const std::size_t vocab = arena.model_.config().n_vocab;
+  for (std::size_t i = 0; i < n; ++i) {
+    Session& s = *sessions[i];
+    s.last_logits_.assign(arena.pass_logits_.begin() + static_cast<std::ptrdiff_t>(i * vocab),
+                          arena.pass_logits_.begin() + static_cast<std::ptrdiff_t>((i + 1) * vocab));
+    s.history_.push_back(tokens[i]);
+    s.position_ += 1;
   }
   return true;
 }

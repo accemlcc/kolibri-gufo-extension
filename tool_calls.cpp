@@ -60,6 +60,24 @@ bool ParseJsonToolCall(std::string_view body, bool complete,
         call.valid = false;
       }
     }
+    if (complete && call.valid && args != nullptr && args->is_object()) {
+      // keep the arguments exactly as the model wrote them (see RememberToolArguments)
+      const std::size_t key = body.find("\"arguments\"");
+      const std::size_t colon = key == std::string_view::npos ? key : body.find(':', key);
+      if (colon != std::string_view::npos) {
+        std::string_view raw = TrimWs(body.substr(colon + 1));
+        if (!raw.empty() && raw.back() == '}') {
+          raw.remove_suffix(1);
+          raw = TrimWs(raw);
+          try {
+            if (json::parse(raw).is_object()) {
+              RememberToolArguments(call.name, args->tojson(json::Value::Numbers::kAsParsed), raw);
+            }
+          } catch (...) {
+          }
+        }
+      }
+    }
     *out = std::move(call);
     return true;
   } catch (...) {
